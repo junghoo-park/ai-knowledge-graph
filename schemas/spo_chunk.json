@@ -1,0 +1,22 @@
+{
+  "type": "object",
+  "required": ["chunk_id", "source_file", "triplets"],
+  "properties": {
+    "chunk_id": {"type": "string", "pattern": "^chunk_[0-9]{4}$"},
+    "source_file": {"type": "string"},
+    "triplets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["subject", "predicate", "object", "confidence"],
+        "properties": {
+          "subject": {"type": "string", "minLength": 1},
+          "predicate": {"type": "string", "minLength": 1},
+          "object": {"type": "string", "minLength": 1},
+          "confidence": {"enum": ["EXTRACTED", "INFERRED", "AMBIGUOUS"]},
+          "source_quote": {"type": "string"}
+        }
+      }
+    }
+  }
+}

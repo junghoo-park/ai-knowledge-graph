@@ -1,7 +1,7 @@
 """Entity standardization and relationship inference for knowledge graphs."""
 import re
 from collections import defaultdict
-from src.knowledge_graph.llm import call_llm
+# call_llm removed in harness-integration
 from src.knowledge_graph.prompts import prompt_factory
 
 def limit_predicate_length(predicate, max_words=3):
@@ -229,17 +229,28 @@ def infer_relationships(triples, config):
     
     new_triples = []
     
-    # Use LLM to infer relationships between isolated communities if configured
-    if config.get("inference", {}).get("use_llm_for_inference", True):
-        # Infer relationships between different communities
-        community_triples = _infer_relationships_with_llm(valid_triples, communities, config)
-        if community_triples:
-            new_triples.extend(community_triples)
-            
-        # Infer relationships within the same communities for semantically related entities
-        within_community_triples = _infer_within_community_relationships(valid_triples, communities, config)
-        if within_community_triples:
-            new_triples.extend(within_community_triples)
+    # harness-integration: LLM inference disabled.
+    # Load pre-computed inferred edges from disk if available.
+    _inferred_edges_path = config.get("inference", {}).get("inferred_edges_path", None)
+    if _inferred_edges_path:
+        import os, json as _json
+        if os.path.exists(_inferred_edges_path):
+            try:
+                _data = _json.loads(open(_inferred_edges_path).read())
+                for e in _data.get("inferred_edges", []):
+                    if "source" in e and "target" in e and "predicate" in e:
+                        new_triples.append({
+                            "subject": e["source"],
+                            "predicate": e["predicate"],
+                            "object": e["target"],
+                            "inferred": True,
+                            "confidence": "INFERRED",
+                        })
+                print(f"[infer_relationships] loaded {len(new_triples)} inferred edges from disk")
+            except Exception as _e:
+                print(f"[infer_relationships] could not load inferred_edges_path: {_e}")
+        else:
+            print(f"[infer_relationships] inferred_edges_path not found: {_inferred_edges_path}")
     
     # Apply transitive inference rules
     transitive_triples = _apply_transitive_inference(valid_triples, graph)
@@ -408,44 +419,9 @@ def _resolve_entities_with_llm(triples, config):
     system_prompt = prompt_factory.get_prompt("entity_resolution_system")
     user_prompt = prompt_factory.get_prompt("entity_resolution_user", entity_list)
     
-    try:
-        # LLM configuration
-        model = config["llm"]["model"]
-        api_key = config["llm"]["api_key"]
-        max_tokens = config["llm"]["max_tokens"]
-        temperature = config["llm"]["temperature"]
-        base_url = config["llm"]["base_url"]
-        
-        # Call LLM
-        response = call_llm(model, user_prompt, api_key, system_prompt, max_tokens, temperature, base_url)
-        
-        # Extract JSON mapping
-        import json
-        from src.knowledge_graph.llm import extract_json_from_text
-        
-        entity_mapping = extract_json_from_text(response)
-        
-        if entity_mapping and isinstance(entity_mapping, dict):
-            # Apply the mapping to standardize entities
-            entity_to_standard = {}
-            for standard, variants in entity_mapping.items():
-                for variant in variants:
-                    entity_to_standard[variant] = standard
-                # Also map the standard form to itself
-                entity_to_standard[standard] = standard
-            
-            # Apply standardization to triples
-            for triple in triples:
-                triple["subject"] = entity_to_standard.get(triple["subject"], triple["subject"])
-                triple["object"] = entity_to_standard.get(triple["object"], triple["object"])
-                
-            print(f"Applied LLM-based entity standardization for {len(entity_mapping)} entity groups")
-        else:
-            print("Could not extract valid entity mapping from LLM response")
-    
-    except Exception as e:
-        print(f"Error in LLM-based entity resolution: {e}")
-    
+    # LLM-based standardization disabled in harness-integration.
+    # rapidfuzz standardization is handled in post-extract mode.
+    print("[standardize] LLM call skipped (harness-integration). Use --mode post-extract for rapidfuzz standardization.")
     return triples
 
 def _infer_relationships_with_llm(triples, communities, config):
@@ -507,38 +483,8 @@ def _infer_relationships_with_llm(triples, communities, config):
                 "relationship_inference_user", entities1, entities2, triples_text
             )
             
-            try:
-                # LLM configuration
-                model = config["llm"]["model"]
-                api_key = config["llm"]["api_key"]
-                max_tokens = config["llm"]["max_tokens"]
-                temperature = config["llm"]["temperature"]
-                base_url = config["llm"]["base_url"]
-                
-                # Call LLM
-                response = call_llm(model, user_prompt, api_key, system_prompt, max_tokens, temperature, base_url)
-                
-                # Extract JSON results
-                from src.knowledge_graph.llm import extract_json_from_text
-                inferred_triples = extract_json_from_text(response)
-                
-                if inferred_triples and isinstance(inferred_triples, list):
-                    # Mark as inferred and add to new triples
-                    for triple in inferred_triples:
-                        if "subject" in triple and "predicate" in triple and "object" in triple:
-                            # Skip self-referencing triples
-                            if triple["subject"] == triple["object"]:
-                                continue
-                            triple["inferred"] = True
-                            triple["predicate"] = limit_predicate_length(triple["predicate"])
-                            new_triples.append(triple)
-                    
-                    print(f"Inferred {len(new_triples)} new relationships between communities")
-                else:
-                    print("Could not extract valid inferred relationships from LLM response")
-            
-            except Exception as e:
-                print(f"Error in LLM-based relationship inference: {e}")
+            # LLM call disabled in harness-integration.
+            pass
     
     return new_triples 
 
@@ -623,38 +569,8 @@ def _infer_within_community_relationships(triples, communities, config):
             "within_community_user", pairs_text, triples_text
         )
         
-        try:
-            # LLM configuration
-            model = config["llm"]["model"]
-            api_key = config["llm"]["api_key"]
-            max_tokens = config["llm"]["max_tokens"]
-            temperature = config["llm"]["temperature"]
-            base_url = config["llm"]["base_url"]
-            
-            # Call LLM
-            response = call_llm(model, user_prompt, api_key, system_prompt, max_tokens, temperature, base_url)
-            
-            # Extract JSON results
-            from src.knowledge_graph.llm import extract_json_from_text
-            inferred_triples = extract_json_from_text(response)
-            
-            if inferred_triples and isinstance(inferred_triples, list):
-                # Mark as inferred and add to new triples
-                for triple in inferred_triples:
-                    if "subject" in triple and "predicate" in triple and "object" in triple:
-                        # Skip self-referencing triples
-                        if triple["subject"] == triple["object"]:
-                            continue
-                        triple["inferred"] = True
-                        triple["predicate"] = limit_predicate_length(triple["predicate"])
-                        new_triples.append(triple)
-                
-                print(f"Inferred {len(inferred_triples)} new relationships within communities")
-            else:
-                print("Could not extract valid inferred relationships from LLM response")
-        
-        except Exception as e:
-            print(f"Error in LLM-based relationship inference within communities: {e}")
+        # LLM call disabled in harness-integration.
+        pass
     
     return new_triples
 
