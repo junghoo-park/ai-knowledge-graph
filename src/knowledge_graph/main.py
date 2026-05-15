@@ -14,7 +14,14 @@ from src.knowledge_graph.llm import extract_json_from_text
 from src.knowledge_graph.visualization import visualize_knowledge_graph, sample_data_visualization
 from src.knowledge_graph.text_utils import chunk_text
 from src.knowledge_graph.entity_standardization import standardize_entities, infer_relationships, limit_predicate_length
-from src.knowledge_graph.entity_filter import is_meaningful, passes_synthesize_filter, _is_user_edited
+from src.knowledge_graph.entity_filter import (
+    is_meaningful,
+    passes_synthesize_filter,
+    _is_user_edited,
+    compute_trust_score,
+    extract_latest_source_date,
+    detect_superseded,
+)
 from src.knowledge_graph.graphify_bridge import GraphifyBridge
 from src.knowledge_graph.canonical_id import slugify, AliasIndex
 from src.knowledge_graph.prompts import prompt_factory
@@ -1139,6 +1146,15 @@ def run_synthesize(args, config):
         # Code Repos (graphify bridge)
         code_repos_section = bridge.format_code_repos_section(entity)
 
+        # Phase 3: trust + temporal tagging
+        trust_score = compute_trust_score(sources, vault)
+        latest_src_date = extract_latest_source_date(sources, vault)
+        superseded = detect_superseded(entity, triplets)
+        superseded_yaml = (
+            "[" + ", ".join(f'"{s}"' for s in superseded) + "]"
+            if superseded else "[]"
+        )
+
         frontmatter = (
             "---\n"
             f"title: {entity}\n"
@@ -1147,6 +1163,9 @@ def run_synthesize(args, config):
             "generated_by: ai-kg\n"
             f"updated: {today_str}\n"
             f"source_count: {len(sources)}\n"
+            f"trust_score: {trust_score}\n"
+            f"latest_source_date: {latest_src_date or 'unknown'}\n"
+            f"superseded_by: {superseded_yaml}\n"
             f"canonical_id: {canonical_id or slug}\n"
             "aliases: []\n"
             "user_edited: false\n"
@@ -1231,6 +1250,294 @@ def run_synthesize(args, config):
 
 
 # ---------------------------------------------------------------------------
+# Harness mode: absorb-query (Phase 3)
+# ---------------------------------------------------------------------------
+
+def run_absorb_query(args, config):
+    """Generate a delta note answering a user query, gated by human approval.
+
+    Flow:
+    1. Resolve --entity slug → Wiki/entities/{slug}.md (must exist).
+    2. Build a triplet-based (LLM-free) answer for --query.
+    3. Write delta note: Wiki/entities/.delta/{slug}-{timestamp}.md.
+    4. Approval gate (unless --auto-approve). On non-interactive stdin → reject.
+    5. On approval: append a Query entry under `## Query 축적` in the entity page.
+    6. Append a line to Wiki/entities/log.md.
+    """
+    from pathlib import Path
+    from datetime import datetime
+
+    if not args.query:
+        print("Error: --query is required for --mode absorb-query")
+        sys.exit(1)
+    if not args.entity:
+        print("Error: --entity is required for --mode absorb-query")
+        sys.exit(1)
+
+    vault = Path(args.input)
+    output_dir = Path(args.output_dir)
+    entities_dir = vault / 'Wiki' / 'entities'
+    if not entities_dir.exists():
+        print(f"[absorb-query] {entities_dir} 없음. 먼저 --mode synthesize 실행 필요.")
+        sys.exit(1)
+
+    slug = slugify(args.entity)
+    if not slug:
+        print(f"[absorb-query] 잘못된 entity 이름: {args.entity!r}")
+        sys.exit(1)
+    page_path = entities_dir / f'{slug}.md'
+    if not page_path.exists():
+        print(f"[absorb-query] entity page 없음: {page_path.relative_to(vault)}")
+        print(f"  사용 가능한 slug 예시: ls Wiki/entities/*.md")
+        sys.exit(1)
+
+    triplets_path = output_dir / '.all_triplets.json'
+    if not triplets_path.exists():
+        print(f"[absorb-query] {triplets_path} 없음. 먼저 /ai-kg 실행 필요.")
+        sys.exit(1)
+    all_triplets = json.loads(triplets_path.read_text(encoding='utf-8'))
+
+    # 1. Triplet-based answer (no LLM).
+    target_lc = args.entity.strip().lower()
+    matched = []
+    for t in all_triplets:
+        if not isinstance(t, dict):
+            continue
+        subj = (t.get('subject') or '').strip()
+        obj = (t.get('object') or '').strip()
+        if subj.lower() == target_lc or obj.lower() == target_lc:
+            matched.append(t)
+    matched = matched[:10]
+
+    answer_lines = []
+    if matched:
+        for t in matched:
+            subj = (t.get('subject') or '').strip()
+            pred = (t.get('predicate') or '').strip()
+            obj = (t.get('object') or '').strip()
+            answer_lines.append(f"- {subj} → **{pred}** → {obj}")
+    else:
+        answer_lines.append("_관련 triplet 없음 — 답변 부족_")
+    answer_block = '\n'.join(answer_lines)
+
+    # 2. Delta note
+    delta_dir = entities_dir / '.delta'
+    delta_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now().strftime('%Y%m%d-%H%M%S')
+    delta_path = delta_dir / f'{slug}-{ts}.md'
+    delta_text = (
+        "---\n"
+        "type: entity-delta\n"
+        f"entity: {args.entity}\n"
+        f"slug: {slug}\n"
+        f"created: {datetime.now().isoformat(timespec='seconds')}\n"
+        "kg_exclude: true\n"
+        "---\n"
+        f"\n# Delta: {args.entity}\n"
+        f"\n## Query\n\n{args.query}\n"
+        f"\n## Answer (triplet-based)\n\n{answer_block}\n"
+        "\n## Merge Suggestion\n\n"
+        f"`{page_path.relative_to(vault)}` 의 `## Query 축적` 섹션에 위 Q&A를 추가합니다.\n"
+    )
+    delta_path.write_text(delta_text, encoding='utf-8')
+    print(f"[absorb-query] delta note 작성: {delta_path.relative_to(vault)}")
+
+    # 3. Approval gate
+    approved = bool(args.auto_approve)
+    if not approved:
+        try:
+            ans = input("이 delta를 entity page에 병합하시겠습니까? (y/N): ").strip().lower()
+        except EOFError:
+            print("[absorb-query] non-interactive stdin → 자동 거부. --auto-approve 사용하세요.")
+            sys.exit(2)
+        approved = ans == 'y'
+    if not approved:
+        print("[absorb-query] 사용자 거부. delta만 남기고 종료.")
+        return
+
+    # 4. Append to entity page under ## Query 축적
+    page_text = page_path.read_text(encoding='utf-8')
+    today_str = datetime.now().strftime('%Y-%m-%d')
+    query_entry = (
+        f"\n### {today_str} — {args.query.strip()}\n\n"
+        f"{answer_block}\n"
+        f"\n_(delta: `{delta_path.relative_to(vault)}`)_\n"
+    )
+    marker = "<!-- 사용자 query 히스토리가 여기에 축적됩니다 -->"
+    if marker in page_text:
+        page_text = page_text.replace(marker, marker + query_entry, 1)
+    elif "## Query 축적" in page_text:
+        # Append entry at the very end of the file
+        page_text = page_text.rstrip() + "\n" + query_entry
+    else:
+        # No section yet — append both header and entry
+        page_text = page_text.rstrip() + "\n\n## Query 축적\n" + query_entry
+    page_path.write_text(page_text, encoding='utf-8')
+    print(f"[absorb-query] entity page 갱신: {page_path.relative_to(vault)}")
+
+    # 5. Log
+    log_path = entities_dir / 'log.md'
+    log_line = (
+        f"{datetime.now().strftime('%Y-%m-%d %H:%M')} | absorb-query | "
+        f"{slug} | query=\"{args.query[:60]}\" | delta={delta_path.name}\n"
+    )
+    if log_path.exists():
+        with log_path.open('a', encoding='utf-8') as fp:
+            fp.write(log_line)
+    else:
+        log_path.write_text(
+            "---\ntitle: Entities Synthesis Log\ntype: entity-log\n"
+            "status: active\ngenerated_by: ai-kg\nkg_exclude: true\n---\n\n"
+            "# Entities Synthesis Log\n\n" + log_line,
+            encoding='utf-8',
+        )
+
+
+# ---------------------------------------------------------------------------
+# Harness mode: lint (Phase 3 — pre-emptive quality check)
+# ---------------------------------------------------------------------------
+
+def run_lint(args, config):
+    """Pre-emptive quality checks before SYNTHESIZE.
+
+    Checks (warnings/errors):
+    1. Entities currently failing passes_synthesize_filter (noise warning).
+    2. Wiki/entities/*.md files lacking `generated_by: ai-kg` (external insertion).
+    3. EXCLUDE_DIRS coverage (Wiki/entities, Wiki/synthesis must be excluded).
+    4. canonical_id collisions across entity pages.
+    5. user_edited:true count (info).
+
+    Exit code: 1 if any ERROR, 0 otherwise (warnings only).
+    """
+    import re as _re
+    from pathlib import Path
+    from collections import defaultdict, Counter
+
+    vault = Path(args.input)
+    output_dir = Path(args.output_dir)
+    entities_dir = vault / 'Wiki' / 'entities'
+
+    warnings = 0
+    errors = 0
+
+    # Check 3 (always available): EXCLUDE_DIRS coverage
+    required_excludes = {'Wiki/entities', 'Wiki/synthesis'}
+    missing = required_excludes - set(EXCLUDE_DIRS)
+    if missing:
+        print(f"[ERROR] EXCLUDE_DIRS 누락: {sorted(missing)}")
+        errors += 1
+    else:
+        print("[OK] EXCLUDE_DIRS coverage")
+
+    # Check 1: noise entities from current triplets (only if triplets exist)
+    triplets_path = output_dir / '.all_triplets.json'
+    if triplets_path.exists():
+        try:
+            all_triplets = json.loads(triplets_path.read_text(encoding='utf-8'))
+        except (OSError, json.JSONDecodeError):
+            all_triplets = []
+        entity_sources: dict[str, set] = defaultdict(set)
+        entity_count: dict[str, int] = defaultdict(int)
+        for t in all_triplets:
+            if not isinstance(t, dict):
+                continue
+            src = t.get('_source_file', '')
+            for fld in ('subject', 'object'):
+                e = (t.get(fld) or '').strip()
+                if not e:
+                    continue
+                if src and src != 'inferred':
+                    entity_sources[e].add(src)
+                entity_count[e] += 1
+        noise = [
+            e for e in entity_count
+            if not passes_synthesize_filter(e, entity_sources[e], entity_count[e])
+        ]
+        if noise:
+            print(f"[WARNING] passes_synthesize_filter 미통과 entity: {len(noise)}개 "
+                  f"(예: {noise[:5]})")
+            warnings += 1
+        else:
+            print("[OK] 노이즈 entity 없음")
+    else:
+        print(f"[INFO] {triplets_path} 없음 — Check1 (noise) 건너뜀")
+
+    # Checks 2/4/5: only if entities_dir exists
+    if not entities_dir.exists():
+        print(f"[INFO] {entities_dir} 없음 — entity 파일 기반 체크 건너뜀")
+        print(f"\n[lint] warnings={warnings} errors={errors}")
+        sys.exit(1 if errors else 0)
+
+    canonical_to_files: dict[str, list] = defaultdict(list)
+    external_files: list = []
+    user_edited_count = 0
+    canon_re = _re.compile(r"^\s*canonical_id\s*:\s*(\S+)\s*$", _re.MULTILINE)
+    gen_re = _re.compile(r"^\s*generated_by\s*:\s*ai-kg\s*$", _re.MULTILINE)
+
+    for ent_file in sorted(entities_dir.glob('*.md')):
+        if ent_file.name in ('index.md', 'log.md'):
+            continue
+        try:
+            text = ent_file.read_text(encoding='utf-8', errors='ignore')
+        except OSError:
+            continue
+        # Frontmatter only for the checks
+        m_fm = _re.match(r"\A---\s*\n(.*?)\n---\s*\n", text, _re.DOTALL)
+        fm = m_fm.group(1) if m_fm else ''
+        if fm:
+            if not gen_re.search(fm):
+                external_files.append(ent_file.relative_to(vault).as_posix())
+            cm = canon_re.search(fm)
+            if cm:
+                canonical_to_files[cm.group(1).strip()].append(
+                    ent_file.relative_to(vault).as_posix()
+                )
+            if _re.search(r"^\s*user_edited\s*:\s*(true|True|TRUE)\s*$", fm, _re.MULTILINE):
+                user_edited_count += 1
+        else:
+            external_files.append(ent_file.relative_to(vault).as_posix())
+
+    if external_files:
+        print(f"[WARNING] generated_by:ai-kg 누락 entity 파일: {len(external_files)}개 "
+              f"(예: {external_files[:3]})")
+        warnings += 1
+    else:
+        print("[OK] 모든 entity 파일이 ai-kg 생성")
+
+    dup_canonicals = {k: v for k, v in canonical_to_files.items() if len(v) > 1}
+    if dup_canonicals:
+        print(f"[ERROR] canonical_id 중복: {len(dup_canonicals)}건")
+        for k, v in list(dup_canonicals.items())[:5]:
+            print(f"  - {k}: {v}")
+        errors += 1
+    else:
+        print("[OK] canonical_id 중복 없음")
+
+    # Alias index secondary view
+    alias_index_path = output_dir / '.alias_index.json'
+    if alias_index_path.exists():
+        try:
+            ai_data = json.loads(alias_index_path.read_text(encoding='utf-8'))
+            canon_counts = Counter()
+            if isinstance(ai_data, dict):
+                for v in ai_data.values():
+                    if isinstance(v, str):
+                        canon_counts[v] += 1
+            dups = [c for c, n in canon_counts.items() if n > 1]
+            if dups:
+                print(f"[WARNING] AliasIndex에 다중 alias canonical_id: {len(dups)}개 "
+                      f"(예: {dups[:3]})")
+                warnings += 1
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    print(f"[INFO] user_edited:true 파일 수: {user_edited_count}")
+
+    print(f"\n[lint] warnings={warnings} errors={errors}")
+    sys.exit(1 if errors else 0)
+
+
+# ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
 
@@ -1244,8 +1551,8 @@ def main():
     parser.add_argument('--debug', action='store_true', help='Enable debug output')
     parser.add_argument('--no-standardize', action='store_true', help='Disable entity standardization')
     parser.add_argument('--no-inference', action='store_true', help='Disable relationship inference')
-    parser.add_argument('--mode', choices=['prep', 'post-extract', 'finalize', 'inject-links', 'expand-nodes', 'enrich-stubs-prep', 'suggest-links', 'synthesize'],
-                        help='Harness integration mode: prep/post-extract/finalize/inject-links/expand-nodes/suggest-links/synthesize')
+    parser.add_argument('--mode', choices=['prep', 'post-extract', 'finalize', 'inject-links', 'expand-nodes', 'enrich-stubs-prep', 'suggest-links', 'synthesize', 'absorb-query', 'lint'],
+                        help='Harness integration mode: prep/post-extract/finalize/inject-links/expand-nodes/suggest-links/synthesize/absorb-query/lint')
     parser.add_argument('--output-dir', default=None,
                         help='Output directory for .kg/ harness files')
     parser.add_argument('--update', action='store_true',
@@ -1262,6 +1569,12 @@ def main():
                         help='Synthesize mode: print candidate entities without writing files')
     parser.add_argument('--canary', type=int, default=0,
                         help='Synthesize mode: process only top-N entities by triplet count (0 = all)')
+    parser.add_argument('--query', type=str, default=None,
+                        help='absorb-query mode: user question to absorb into the entity page')
+    parser.add_argument('--entity', type=str, default=None,
+                        help='absorb-query mode: target entity name (slugified into Wiki/entities/<slug>.md)')
+    parser.add_argument('--auto-approve', action='store_true',
+                        help='absorb-query mode: skip human approval gate (CI/testing only)')
 
     args = parser.parse_args()
 
@@ -1323,6 +1636,22 @@ def main():
             print("Error: --input and --output-dir are required for --mode synthesize")
             return
         run_synthesize(args, config)
+        return
+    elif args.mode == 'absorb-query':
+        if not args.input or not args.output_dir:
+            print("Error: --input and --output-dir are required for --mode absorb-query")
+            return
+        run_absorb_query(args, config)
+        return
+    elif args.mode == 'lint':
+        if not args.input:
+            print("Error: --input is required for --mode lint")
+            return
+        # output_dir 기본값 보강: --output-dir 없으면 <input>/.kg
+        if not args.output_dir:
+            from pathlib import Path as _P
+            args.output_dir = str(_P(args.input) / '.kg')
+        run_lint(args, config)
         return
 
     # --- Legacy / non-harness path below (args.mode is None) ---

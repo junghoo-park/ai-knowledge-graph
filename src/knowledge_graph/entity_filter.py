@@ -145,3 +145,143 @@ def passes_synthesize_filter(
     if triplet_count < min_freq:
         return False
     return True
+
+
+# ---------------------------------------------------------------------------
+# Phase 3: Trust score by Wiki source status
+# ---------------------------------------------------------------------------
+STATUS_TRUST: dict[str, float] = {
+    'team': 1.0,
+    'vault': 0.8,
+    'personal': 0.6,
+    'draft': 0.4,
+    'inbox': 0.2,
+}
+
+_STATUS_LINE_RE = re.compile(
+    r"^\s*status\s*:\s*['\"]?([A-Za-z0-9_-]+)['\"]?\s*$",
+    re.MULTILINE,
+)
+_DATE_LINE_RE = re.compile(
+    r"^\s*date\s*:\s*['\"]?(\d{4}-\d{2}-\d{2})['\"]?",
+    re.MULTILINE,
+)
+
+
+def _read_frontmatter_block(file_path: Path) -> str:
+    """Return the YAML frontmatter body (without the --- fences), or ''.
+
+    Lightweight: avoids importing yaml. Returns empty string when the file
+    is missing, unreadable, or has no leading frontmatter.
+    """
+    if not file_path or not file_path.is_file():
+        return ''
+    try:
+        text = file_path.read_text(encoding='utf-8', errors='ignore')
+    except OSError:
+        return ''
+    m = _FRONTMATTER_RE.match(text)
+    if not m:
+        return ''
+    return m.group(1)
+
+
+def _status_from_file(file_path: Path) -> str:
+    """Extract `status:` value from frontmatter, lowercased. '' if absent."""
+    fm = _read_frontmatter_block(file_path)
+    if not fm:
+        return ''
+    m = _STATUS_LINE_RE.search(fm)
+    if not m:
+        return ''
+    return m.group(1).strip().lower()
+
+
+def compute_trust_score(source_files, vault_path: Path) -> float:
+    """Average trust score across `source_files` based on Wiki status.
+
+    `source_files` is an iterable of vault-relative paths (as stored in
+    triplets' `_source_file`). Each file's `status:` frontmatter value is
+    mapped via STATUS_TRUST. Files whose status cannot be determined
+    contribute the neutral 0.5 default.
+
+    Returns 0.5 when `source_files` is empty (no signal).
+    """
+    try:
+        files = list(source_files)
+    except TypeError:
+        return 0.5
+    if not files:
+        return 0.5
+
+    total = 0.0
+    for rel in files:
+        if not rel or rel == 'inferred':
+            total += 0.5
+            continue
+        full = (vault_path / rel) if vault_path else Path(rel)
+        status = _status_from_file(full)
+        total += STATUS_TRUST.get(status, 0.5)
+    return round(total / len(files), 3)
+
+
+def extract_latest_source_date(source_files, vault_path: Path) -> str:
+    """Return the most recent frontmatter `date:` across `source_files`.
+
+    Returns '' if no date can be read. Keeps frontmatter lean by exposing
+    only the latest date (per Phase 3 critic guidance: do not dump full
+    per-file dates).
+    """
+    try:
+        files = list(source_files)
+    except TypeError:
+        return ''
+    latest = ''
+    for rel in files:
+        if not rel or rel == 'inferred':
+            continue
+        full = (vault_path / rel) if vault_path else Path(rel)
+        fm = _read_frontmatter_block(full)
+        if not fm:
+            continue
+        m = _DATE_LINE_RE.search(fm)
+        if not m:
+            continue
+        d = m.group(1)
+        if d > latest:
+            latest = d
+    return latest
+
+
+def detect_superseded(entity: str, triplets) -> list:
+    """Return list of objects from triplets where subject==entity and
+    predicate is a supersession marker (`supersedes`, `replaces`, deprecates).
+
+    De-duplicated, original casing preserved.
+    """
+    if not entity:
+        return []
+    markers = {'supersedes', 'replaces', 'deprecates', 'supersede', 'replace'}
+    seen = []
+    seen_lc = set()
+    try:
+        iterator = iter(triplets)
+    except TypeError:
+        return []
+    for t in iterator:
+        if not isinstance(t, dict):
+            continue
+        subj = (t.get('subject') or '').strip()
+        if subj != entity:
+            continue
+        pred = (t.get('predicate') or '').strip().lower()
+        if pred not in markers:
+            continue
+        obj = (t.get('object') or '').strip()
+        if not obj:
+            continue
+        if obj.lower() in seen_lc:
+            continue
+        seen.append(obj)
+        seen_lc.add(obj.lower())
+    return seen
