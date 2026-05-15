@@ -14,7 +14,9 @@ from src.knowledge_graph.llm import extract_json_from_text
 from src.knowledge_graph.visualization import visualize_knowledge_graph, sample_data_visualization
 from src.knowledge_graph.text_utils import chunk_text
 from src.knowledge_graph.entity_standardization import standardize_entities, infer_relationships, limit_predicate_length
-from src.knowledge_graph.entity_filter import is_meaningful, passes_synthesize_filter
+from src.knowledge_graph.entity_filter import is_meaningful, passes_synthesize_filter, _is_user_edited
+from src.knowledge_graph.graphify_bridge import GraphifyBridge
+from src.knowledge_graph.canonical_id import slugify, AliasIndex
 from src.knowledge_graph.prompts import prompt_factory
 
 
@@ -1005,6 +1007,230 @@ def run_suggest_links(args, config):
 
 
 # ---------------------------------------------------------------------------
+# Harness mode: synthesize
+# ---------------------------------------------------------------------------
+
+def run_synthesize(args, config):
+    """all_triplets.json → Wiki/entities/{slug}.md 생성 (SYNTHESIZE 스텝).
+
+    - passes_synthesize_filter (min_sources=2, min_freq=3) 통과 엔티티만 처리
+    - user_edited: true frontmatter 가진 파일은 skip
+    - canary > 0: triplet_count desc 정렬 후 top-N만 처리
+    - dry_run: 후보 목록만 출력, 파일 쓰기 없음
+    """
+    from pathlib import Path
+    from collections import defaultdict
+    from datetime import datetime, date
+
+    vault = Path(args.input)
+    output_dir = Path(args.output_dir)
+    dry_run = bool(getattr(args, 'dry_run', False))
+    canary = int(getattr(args, 'canary', 0) or 0)
+
+    triplets_path = output_dir / '.all_triplets.json'
+    if not triplets_path.exists():
+        print(f"[synthesize] {triplets_path} 없음. 먼저 /ai-kg를 실행하세요.")
+        return
+
+    all_triplets = json.loads(triplets_path.read_text(encoding='utf-8'))
+
+    # 1. entity_sources / entity_triplets 수집 (run_expand_nodes와 동일 패턴)
+    entity_sources: dict[str, set[str]] = defaultdict(set)
+    entity_triplets: dict[str, list[dict]] = defaultdict(list)
+    for t in all_triplets:
+        subj = (t.get('subject') or '').strip()
+        obj = (t.get('object') or '').strip()
+        src = t.get('_source_file', '')
+        if src and src != 'inferred':
+            for e in (subj, obj):
+                if e:
+                    entity_sources[e].add(src)
+                    entity_triplets[e].append(t)
+
+    synth_cfg = config.get('synthesize', {}) if isinstance(config, dict) else {}
+    min_sources = synth_cfg.get('min_sources', 2)
+    min_freq = synth_cfg.get('min_freq', 3)
+
+    qualified = [
+        e for e in entity_sources
+        if passes_synthesize_filter(
+            e,
+            entity_sources[e],
+            len(entity_triplets[e]),
+            min_sources=min_sources,
+            min_freq=min_freq,
+        )
+    ]
+
+    qualified.sort(key=lambda e: len(entity_triplets[e]), reverse=True)
+    if canary > 0:
+        qualified = qualified[:canary]
+
+    print(f"[synthesize] 후보 entity: {len(qualified)}개"
+          f" (min_sources={min_sources}, min_freq={min_freq}, canary={canary}, dry_run={dry_run})")
+
+    if dry_run:
+        for i, e in enumerate(qualified, 1):
+            n_src = len(entity_sources[e])
+            n_trip = len(entity_triplets[e])
+            print(f"  {i:3d}. {e}  (sources={n_src}, triplets={n_trip})")
+        return
+
+    entities_dir = vault / 'Wiki' / 'entities'
+    entities_dir.mkdir(parents=True, exist_ok=True)
+
+    registry_path = vault / '.harness' / 'repo-registry.json'
+    bridge = GraphifyBridge(registry_path)
+
+    alias_index = AliasIndex(output_dir / '.alias_index.json')
+
+    today_str = date.today().strftime('%Y-%m-%d')
+    created, updated, skipped = 0, 0, 0
+
+    for entity in qualified:
+        slug = slugify(entity)
+        if not slug:
+            skipped += 1
+            continue
+        page_path = entities_dir / f'{slug}.md'
+
+        if _is_user_edited(page_path):
+            skipped += 1
+            print(f"  [skip user_edited] {slug}")
+            continue
+
+        triplets = entity_triplets[entity]
+        sources = entity_sources[entity]
+
+        # AliasIndex 등록 (canonical_id 추적)
+        canonical_id = alias_index.register(entity)
+
+        # 상위 3개 predicate+object → ## 개요 (템플릿 기반, LLM 호출 없음)
+        subject_triplets = [t for t in triplets if (t.get('subject') or '').strip() == entity]
+        top_for_summary = subject_triplets[:3] if subject_triplets else triplets[:3]
+        if top_for_summary:
+            summary_bullets = []
+            for t in top_for_summary:
+                pred = (t.get('predicate') or '').strip()
+                obj = (t.get('object') or '').strip()
+                subj = (t.get('subject') or '').strip()
+                if subj == entity:
+                    summary_bullets.append(f"- **{pred}** → {obj}")
+                else:
+                    summary_bullets.append(f"- {subj} → **{pred}** → (this)")
+            overview = '\n'.join(summary_bullets)
+        else:
+            overview = "_관련 컨텍스트 부족 — 직접 보완 필요_"
+
+        # Vault 참조: source_files에서 [[노트명]]
+        source_files_sorted = sorted(sources)
+        vault_refs = '\n'.join(f"- [[{Path(s).stem}]]" for s in source_files_sorted[:20])
+        if not vault_refs:
+            vault_refs = "_없음_"
+
+        # 관계: subject=entity 트리플의 predicate+object (상위 5개)
+        rel_lines = []
+        for t in subject_triplets[:5]:
+            pred = (t.get('predicate') or '').strip()
+            obj = (t.get('object') or '').strip()
+            rel_lines.append(f"- **{pred}** → [[{obj}]]")
+        relations = '\n'.join(rel_lines) if rel_lines else "_없음_"
+
+        # Code Repos (graphify bridge)
+        code_repos_section = bridge.format_code_repos_section(entity)
+
+        frontmatter = (
+            "---\n"
+            f"title: {entity}\n"
+            "type: entity\n"
+            "status: active\n"
+            "generated_by: ai-kg\n"
+            f"updated: {today_str}\n"
+            f"source_count: {len(sources)}\n"
+            f"canonical_id: {canonical_id or slug}\n"
+            "aliases: []\n"
+            "user_edited: false\n"
+            "kg_exclude: false\n"
+            "---\n"
+        )
+        body = (
+            f"\n# {entity}\n"
+            "\n## 개요\n\n"
+            f"{overview}\n"
+            "\n## Vault 참조\n\n"
+            f"{vault_refs}\n"
+            "\n## 관계\n\n"
+            f"{relations}\n"
+        )
+        if code_repos_section:
+            body += "\n" + code_repos_section
+        body += (
+            "\n## 모순·미해결\n\n"
+            "_없음_\n"
+            "\n## Query 축적\n\n"
+            "<!-- 사용자 query 히스토리가 여기에 축적됩니다 -->\n"
+        )
+
+        page_text = frontmatter + body
+        already_exists = page_path.exists()
+        page_path.write_text(page_text, encoding='utf-8')
+        if already_exists:
+            updated += 1
+        else:
+            created += 1
+
+    # 2. index.md 갱신
+    index_path = entities_dir / 'index.md'
+    index_text = (
+        "---\n"
+        "title: Entities Index\n"
+        "type: entity-index\n"
+        "status: active\n"
+        "generated_by: ai-kg\n"
+        f"updated: {today_str}\n"
+        "kg_exclude: false\n"
+        "---\n"
+        "\n# Entities Index\n"
+        "\nai-kg SYNTHESIZE가 생성한 entity 페이지 목록입니다.\n"
+        "\n```dataview\n"
+        "TABLE source_count AS \"sources\", updated\n"
+        "FROM \"Wiki/entities\"\n"
+        "WHERE type = \"entity\"\n"
+        "SORT source_count DESC\n"
+        "```\n"
+    )
+    index_path.write_text(index_text, encoding='utf-8')
+
+    # 3. log.md append
+    log_path = entities_dir / 'log.md'
+    now_str = datetime.now().strftime('%Y-%m-%d %H:%M')
+    log_line = (
+        f"{now_str} | synthesize | "
+        f"{created} created / {updated} updated / {skipped} skipped"
+        f" (canary={canary}, total_candidates={len(qualified)})\n"
+    )
+    if log_path.exists():
+        with log_path.open('a', encoding='utf-8') as fp:
+            fp.write(log_line)
+    else:
+        header = (
+            "---\n"
+            "title: Entities Synthesis Log\n"
+            "type: entity-log\n"
+            "status: active\n"
+            "generated_by: ai-kg\n"
+            "kg_exclude: true\n"
+            "---\n"
+            "\n# Entities Synthesis Log\n"
+            "\nai-kg SYNTHESIZE 실행 기록 (append-only).\n\n"
+        )
+        log_path.write_text(header + log_line, encoding='utf-8')
+
+    print(f"[synthesize] {created} created / {updated} updated / {skipped} skipped"
+          f" → {entities_dir.relative_to(vault)}")
+
+
+# ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
 
@@ -1018,8 +1244,8 @@ def main():
     parser.add_argument('--debug', action='store_true', help='Enable debug output')
     parser.add_argument('--no-standardize', action='store_true', help='Disable entity standardization')
     parser.add_argument('--no-inference', action='store_true', help='Disable relationship inference')
-    parser.add_argument('--mode', choices=['prep', 'post-extract', 'finalize', 'inject-links', 'expand-nodes', 'enrich-stubs-prep', 'suggest-links'],
-                        help='Harness integration mode: prep/post-extract/finalize/inject-links/expand-nodes/suggest-links')
+    parser.add_argument('--mode', choices=['prep', 'post-extract', 'finalize', 'inject-links', 'expand-nodes', 'enrich-stubs-prep', 'suggest-links', 'synthesize'],
+                        help='Harness integration mode: prep/post-extract/finalize/inject-links/expand-nodes/suggest-links/synthesize')
     parser.add_argument('--output-dir', default=None,
                         help='Output directory for .kg/ harness files')
     parser.add_argument('--update', action='store_true',
@@ -1032,6 +1258,10 @@ def main():
                         help='Preserve existing linked_to values and append new suggestions')
     parser.add_argument('--yes', action='store_true',
                         help='Apply all suggestions without user confirmation (use with --apply)')
+    parser.add_argument('--dry-run', action='store_true',
+                        help='Synthesize mode: print candidate entities without writing files')
+    parser.add_argument('--canary', type=int, default=0,
+                        help='Synthesize mode: process only top-N entities by triplet count (0 = all)')
 
     args = parser.parse_args()
 
@@ -1087,6 +1317,12 @@ def main():
             print("Usage: --mode suggest-links --target <idea-file-or-directory>")
             sys.exit(1)
         run_suggest_links(args, config)
+        return
+    elif args.mode == 'synthesize':
+        if not args.input or not args.output_dir:
+            print("Error: --input and --output-dir are required for --mode synthesize")
+            return
+        run_synthesize(args, config)
         return
 
     # --- Legacy / non-harness path below (args.mode is None) ---
