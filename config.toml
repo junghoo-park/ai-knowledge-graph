@@ -12,6 +12,32 @@ enabled = true             # Whether to enable relationship inference
 use_llm_for_inference = true  # Whether to use LLM for relationship inference
 apply_transitive = true    # Whether to apply transitive inference rules
 
+[inject_links]
+min_shared_entities = 2
+max_links_per_note = 10
+scope = [
+  "Wiki/draft", "Wiki/vault", "Wiki/personal", "Wiki/team",
+  "Team Management/Decisions", "Ideas",
+]
+
 [visualization]
-edge_smooth = false  # Options: false, "dynamic", "continuous", "discrete", "diagonalCross", 
+edge_smooth = false  # Options: false, "dynamic", "continuous", "discrete", "diagonalCross",
                          # "straightCross", "horizontal", "vertical", "curvedCW", "curvedCCW", "cubicBezier": true = "continuous"
+
+[graphify]
+# graphify-out/graph.json 경로 목록 (비어있으면 sidecar 비활성)
+graph_json_paths = []
+
+[suggest_links]
+min_score = 0.15
+top_n = 5
+include_ideas_as_candidates = false
+freshness_days = 90
+
+[suggest_links.kind_bonus]
+wiki_vault = 0.20
+wiki_personal = 0.20
+wiki_team = 0.20
+wiki_draft = 0.10
+decisions = 0.15
+ideas = 0.00

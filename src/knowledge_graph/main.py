@@ -14,7 +14,19 @@ from src.knowledge_graph.llm import extract_json_from_text
 from src.knowledge_graph.visualization import visualize_knowledge_graph, sample_data_visualization
 from src.knowledge_graph.text_utils import chunk_text
 from src.knowledge_graph.entity_standardization import standardize_entities, infer_relationships, limit_predicate_length
+from src.knowledge_graph.entity_filter import is_meaningful, passes_synthesize_filter
 from src.knowledge_graph.prompts import prompt_factory
+
+
+# ---------------------------------------------------------------------------
+# Vault scan scope (module-level so prep / post-extract / synthesize share it)
+# ---------------------------------------------------------------------------
+WATCH_DIRS = ['Wiki', 'Team Management', 'Ideas']
+EXCLUDE_DIRS = {
+    'Team Management/1on1',
+    'Wiki/entities',
+    'Wiki/synthesis',
+}
 
 
 def process_with_llm(config, input_text, debug=False):
@@ -72,9 +84,7 @@ def run_prep(args, config):
         old_manifest = json.loads(manifest_path.read_text())
 
     # vault prose 전용: Wiki/, Team Management/, Ideas/ 하위 .md만
-    WATCH_DIRS = ['Wiki', 'Team Management', 'Ideas']
-    EXCLUDE_DIRS = {'Team Management/1on1'}
-
+    # WATCH_DIRS / EXCLUDE_DIRS는 모듈 레벨 상수 사용 (prep + synthesize 공유)
     md_files = []
     for d in WATCH_DIRS:
         p = input_path / d
@@ -226,6 +236,36 @@ def run_post_extract(args, config):
 # Harness mode: finalize
 # ---------------------------------------------------------------------------
 
+def _write_graphify_sidecar(kg_dir, all_triplets, config):
+    """ai-kg 트리플 중 graphify 노드 레이블과 매칭되는 것을 sidecar로 저장."""
+    from pathlib import Path
+    graphify_graph_paths = config.get("graphify", {}).get("graph_json_paths", [])
+    if not graphify_graph_paths:
+        return
+
+    sidecar = []
+    for gpath in graphify_graph_paths:
+        p = Path(gpath)
+        if not p.exists():
+            continue
+        try:
+            gdata = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        node_labels = {n.get("label", "").lower() for n in gdata.get("nodes", [])}
+        matched = [
+            t for t in all_triplets
+            if t.get("subject", "").lower() in node_labels
+            or t.get("object", "").lower() in node_labels
+        ]
+        sidecar.append({"graphify_graph": str(p), "matched_triplets": matched})
+
+    if sidecar:
+        out = Path(kg_dir) / "graphify_sidecar.json"
+        out.write_text(json.dumps(sidecar, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"[finalize] graphify sidecar: {sum(len(s['matched_triplets']) for s in sidecar)}개 트리플 → {out}")
+
+
 def run_finalize(args, config):
     """inferred_edges 머지 + deleted 노드 제거 + 시각화."""
     from pathlib import Path
@@ -300,6 +340,669 @@ def run_finalize(args, config):
     if partial:
         print(f"  ⚠ partial graph: {len(failed_chunks)} chunks failed")
 
+    # graphify sidecar 작성 (config에 graph_json_paths 설정 시)
+    _write_graphify_sidecar(output_dir, all_triplets, config)
+
+
+# ---------------------------------------------------------------------------
+# Harness mode: inject-links
+# ---------------------------------------------------------------------------
+
+def run_inject_links(args, config):
+    """all_triplets 기반 Obsidian wikilink 역주입.
+
+    공유 엔티티 수 >= threshold인 노트 쌍에 대해 각 노트 하단에
+    <!-- ai-kg-links-start/end --> 마커로 묶인 ## Related (ai-kg) 섹션을 추가/갱신.
+    """
+    from pathlib import Path
+    from collections import defaultdict
+
+    vault = Path(args.input)
+    output_dir = Path(args.output_dir)
+
+    all_triplets = json.loads((output_dir / '.all_triplets.json').read_text())
+
+    # 파일별 엔티티 집합
+    file_entities = defaultdict(set)
+    for t in all_triplets:
+        src = t.get('_source_file', '')
+        if not src or src == 'inferred':
+            continue
+        subj = t.get('subject', '').strip()
+        obj = t.get('object', '').strip()
+        if subj:
+            file_entities[src].add(subj)
+        if obj:
+            file_entities[src].add(obj)
+
+    THRESHOLD = config.get('inject_links', {}).get('min_shared_entities', 5)
+    MAX_LINKS = config.get('inject_links', {}).get('max_links_per_note', 10)
+    INJECT_SCOPE = tuple(config.get('inject_links', {}).get('scope', [
+        'Wiki/draft', 'Wiki/vault', 'Wiki/personal', 'Wiki/team',
+        'Team Management/Decisions', 'Ideas',
+    ]))
+    EXCLUDE_PREFIXES = tuple(config.get('inject_links', {}).get('exclude_prefixes', [
+        'Wiki/draft/_generated', 'Wiki/draft/_graphify', 'Wiki/draft/_knowledge',
+    ]))
+
+    def _read_note(rel_path: str) -> str:
+        p = vault / rel_path
+        if not p.exists():
+            return ''
+        try:
+            return p.read_text(encoding='utf-8', errors='ignore')
+        except Exception:
+            return ''
+
+    def _is_generated_or_excluded(rel_path: str) -> bool:
+        if any(rel_path.startswith(prefix) for prefix in EXCLUDE_PREFIXES):
+            return True
+        content = _read_note(rel_path)
+        return (
+            'kg_exclude: true' in content
+            or 'session_source: "ai-kg expand-nodes"' in content
+            or 'session_source: "graphify expand-nodes"' in content
+        )
+
+    # kg_entity_id frontmatter 여부 확인 (curated entity note 판별용; generated stubs are excluded above)
+    def _has_kg_entity_id(rel_path: str) -> bool:
+        return 'kg_entity_id:' in _read_note(rel_path)
+
+    # scope 내 curated 파일만 포함; generated stubs are hidden from visible graph side effects
+    files = sorted(
+        f for f in file_entities.keys()
+        if any(f.startswith(s) for s in INJECT_SCOPE)
+        and not _is_generated_or_excluded(f)
+    )
+    related = defaultdict(list)
+
+    for i, fa in enumerate(files):
+        for fb in files[i + 1:]:
+            shared = file_entities[fa] & file_entities[fb]
+            if len(shared) >= THRESHOLD:
+                related[fa].append((fb, len(shared), shared))
+                related[fb].append((fa, len(shared), shared))
+
+    MARKER_START = '<!-- ai-kg-links-start -->'
+    MARKER_END = '<!-- ai-kg-links-end -->'
+
+    injected = 0
+    for rel_path, rels in sorted(related.items()):
+        note_path = vault / rel_path
+        if not note_path.exists():
+            continue
+
+        # kg_entity_id 있는 노트(graphify stub) 우선 — +1 보너스 스코어
+        rels_sorted = sorted(
+            rels,
+            key=lambda x: (x[1] + (1 if _has_kg_entity_id(x[0]) else 0)),
+            reverse=True
+        )[:MAX_LINKS]
+
+        link_lines = ['', MARKER_START, '## Related (ai-kg)', '']
+        for related_file, count, shared in rels_sorted:
+            note_name = Path(related_file).stem
+            top_shared = sorted(shared, key=len)[:3]
+            tags_str = ', '.join(f'`{e}`' for e in top_shared)
+            link_lines.append(f'- [[{note_name}]] — {tags_str} ({count}개 공유)')
+        link_lines += ['', MARKER_END]
+        new_section = '\n'.join(link_lines)
+
+        content = note_path.read_text(encoding='utf-8')
+
+        if MARKER_START in content and MARKER_END in content:
+            start_idx = content.index(MARKER_START)
+            end_idx = content.index(MARKER_END) + len(MARKER_END)
+            while start_idx > 0 and content[start_idx - 1] == '\n':
+                start_idx -= 1
+            content = content[:start_idx] + new_section
+        else:
+            content = content.rstrip('\n') + new_section
+
+        note_path.write_text(content, encoding='utf-8')
+        injected += 1
+
+    total_pairs = sum(len(v) for v in related.values()) // 2
+    print(f"[inject-links] {injected}개 노트에 wikilink 주입 완료")
+    print(f"  공유 엔티티 threshold: {THRESHOLD}, 총 관계 쌍: {total_pairs}")
+
+
+# ---------------------------------------------------------------------------
+# Harness mode: expand-nodes
+# ---------------------------------------------------------------------------
+
+def run_expand_nodes(args, config):
+    """Create generated stubs for leaf entities without corresponding notes.
+
+    Default output is Wiki/draft/_generated/ai-kg/YYYY-MM-DD-{slug}.md with
+    kg_exclude: true so generated nodes do not pollute the visible Obsidian
+    graph. Related triplets(≥min_triplets) and source-note links are included.
+    """
+    import re
+    from pathlib import Path
+    from collections import defaultdict
+    from datetime import date
+
+    vault = Path(args.input)
+    output_dir = Path(args.output_dir)
+    draft_root = vault / 'Wiki' / 'draft'
+    output_subdir = config.get('expand_nodes', {}).get('output_subdir', '_generated/ai-kg').strip('/')
+    draft_dir = draft_root if output_subdir in ('', '.') else draft_root / output_subdir
+    draft_dir.mkdir(parents=True, exist_ok=True)
+
+    MARKER_START = '<!-- ai-kg-links-start -->'
+    MARKER_END = '<!-- ai-kg-links-end -->'
+    MIN_TRIPLETS = config.get('expand_nodes', {}).get('min_triplets', 2)
+    today = date.today().strftime('%Y-%m-%d')
+
+    # is_meaningful은 src.knowledge_graph.entity_filter에서 import (모듈 레벨)
+
+    # 1. vault 전체 기존 노트 파일명 집합 (stem 기준, lower)
+    existing_stems = {f.stem.lower() for f in vault.rglob('*.md')}
+
+    # 2. all_triplets에서 entity 목록 + 출처 파일 수집
+    all_triplets = json.loads((output_dir / '.all_triplets.json').read_text())
+
+    entity_sources: dict[str, set[str]] = defaultdict(set)
+    entity_triplets: dict[str, list[dict]] = defaultdict(list)
+    for t in all_triplets:
+        subj, obj = t.get('subject', '').strip(), t.get('object', '').strip()
+        src = t.get('_source_file', '')
+        if src and src != 'inferred':
+            for e in [subj, obj]:
+                if e:
+                    entity_sources[e].add(src)
+                    entity_triplets[e].append(t)
+
+    # 3. 대응 노트 없는 의미 있는 entity = leaf
+    leaf_refs: dict[str, set[str]] = {
+        e: srcs for e, srcs in entity_sources.items()
+        if is_meaningful(e)
+        and e.lower() not in existing_stems
+        and len(entity_triplets[e]) >= MIN_TRIPLETS
+    }
+
+    if not leaf_refs:
+        print('[expand-nodes] 생성할 leaf 노트 없음.')
+        return
+
+    # 4. chunks.json에서 entity 언급 발췌 (원문 컨텍스트)
+    chunk_entity_texts: dict[str, list[str]] = defaultdict(list)
+    chunks_path = output_dir / '.chunks.json'
+    if chunks_path.exists():
+        chunks_data = json.loads(chunks_path.read_text())
+        for chunk in chunks_data.get('chunks', []):
+            text = chunk.get('text', '')
+            for entity in leaf_refs:
+                if entity in text:
+                    # entity가 포함된 문장만 추출 (최대 2문장)
+                    sentences = [s.strip() for s in re.split(r'[.。\n]+', text) if entity in s and len(s.strip()) > 10]
+                    if sentences:
+                        chunk_entity_texts[entity].extend(sentences[:2])
+
+    def _slugify(name: str) -> str:
+        slug = re.sub(r'[^\w\s\-가-힣]', '', name.lower())
+        slug = re.sub(r'[\s]+', '-', slug.strip())
+        return slug[:60]
+
+    created = 0
+    skipped = 0
+    for entity, source_notes in sorted(leaf_refs.items()):
+        triplets = entity_triplets.get(entity, [])
+        if len(triplets) < MIN_TRIPLETS:
+            skipped += 1
+            continue
+
+        slug = _slugify(entity)
+        filepath = draft_dir / f'{today}-{slug}.md'
+        if filepath.exists():
+            skipped += 1
+            continue
+
+        # 관계 목록 + 출처 파일
+        rel_lines = []
+        source_files = set()
+        for t in triplets[:20]:
+            subj, pred, obj = t.get('subject', ''), t.get('predicate', ''), t.get('object', '')
+            quote = t.get('source_quote', '')
+            note_part = f' _(원문: "{quote[:80]}")_' if quote else ''
+            if subj == entity:
+                rel_lines.append(f'- `{entity}` → **{pred}** → [[{obj}]]{note_part}')
+            else:
+                rel_lines.append(f'- [[{subj}]] → **{pred}** → `{entity}`{note_part}')
+            src = t.get('_source_file', '')
+            if src and src != 'inferred':
+                source_files.add(src)
+
+        # 원문 발췌 (chunks 기반)
+        excerpts = list(dict.fromkeys(chunk_entity_texts.get(entity, [])))[:3]  # 중복 제거, 최대 3
+        excerpt_section = ''
+        if excerpts:
+            excerpt_lines = '\n'.join(f'> {s}' for s in excerpts)
+            excerpt_section = f'\n## 원문 발췌\n\n{excerpt_lines}\n'
+
+        # 출처 노트
+        all_sources = source_notes | source_files
+        source_links = '\n'.join(f'- [[{Path(s).stem}]]' for s in sorted(all_sources)[:10])
+
+        frontmatter = f"""---
+title: {entity}
+status: draft
+category: architecture
+date: {today}
+session_source: "ai-kg expand-nodes"
+tags: [ai-kg-generated]
+kg_exclude: true
+---"""
+        body = f"""{excerpt_section}
+## 관련 관계 (ai-kg 추출)
+
+{chr(10).join(rel_lines)}
+
+## 출처 노트
+
+{source_links}
+"""
+        filepath.write_text(frontmatter + body, encoding='utf-8')
+        created += 1
+
+    print(f'[expand-nodes] {created}개 leaf 노트 생성 → {draft_dir.relative_to(vault)}')
+    print(f'  min_triplets={MIN_TRIPLETS} 미달 또는 이미 존재: {skipped}개 건너뜀')
+    if created > 0:
+        print(f'\n[expand-nodes] 💡 LLM prose 요약 제안: --mode enrich-stubs-prep 후 /ai-kg --enrich-stubs 로 {created}개 stub에 ## 개요 추가 가능')
+
+
+def run_enrich_stubs_prep(args, config):
+    """expand-nodes 생성 stub 중 ## 개요 없는 항목을 .enrich_queue.json으로 추출.
+    SKILL.md Step 9에서 이 파일을 읽어 subagent를 병렬 dispatch한다.
+    """
+    from pathlib import Path
+
+    vault = Path(args.input)
+    output_dir = Path(args.output_dir)
+    draft_root = vault / 'Wiki' / 'draft'
+    output_subdir = config.get('expand_nodes', {}).get('output_subdir', '_generated/ai-kg').strip('/')
+    primary = draft_root if output_subdir in ('', '.') else draft_root / output_subdir
+    stubs = []
+    if primary.exists():
+        stubs.extend(primary.rglob('*.md'))
+    # legacy compatibility: old ai-kg stubs may live directly under Wiki/draft
+    if draft_root.exists():
+        stubs.extend(draft_root.glob('*.md'))
+
+    queue = []
+    for stub in sorted(set(stubs)):
+        text = stub.read_text(encoding='utf-8')
+        if 'session_source: "ai-kg expand-nodes"' not in text:
+            continue
+        if '## 개요' in text:
+            continue  # 이미 enriched
+
+        # title 추출
+        title = stub.stem
+        for line in text.split('\n'):
+            if line.startswith('title:'):
+                title = line.replace('title:', '').strip()
+                break
+
+        # 관련 관계 섹션 추출 (subagent context용)
+        relations_section = ''
+        if '## 관련 관계' in text:
+            start = text.find('## 관련 관계')
+            end = text.find('\n## ', start + 1)
+            relations_section = (text[start:end] if end != -1 else text[start:]).strip()
+
+        queue.append({
+            'file': str(stub),
+            'title': title,
+            'relations': relations_section,
+        })
+
+    queue_path = output_dir / '.enrich_queue.json'
+    queue_path.write_text(json.dumps(queue, ensure_ascii=False, indent=2), encoding='utf-8')
+    print(f'[enrich-stubs-prep] {len(queue)}개 stub → {queue_path}')
+    if not queue:
+        print('  (모든 stub에 이미 ## 개요 있음)')
+
+
+# ---------------------------------------------------------------------------
+# Harness mode: suggest-links
+# ---------------------------------------------------------------------------
+
+def run_suggest_links(args, config):
+    """Ideas 파일의 linked_to 필드에 KG 기반 후보 노트를 추천/적용한다."""
+    import re
+    import yaml
+    from pathlib import Path
+    from datetime import datetime, timezone
+    from collections import defaultdict
+
+    vault = Path(args.input)
+    output_dir = Path(args.output_dir)
+
+    # 가드: .all_triplets.json 없으면 종료
+    triplets_path = output_dir / '.all_triplets.json'
+    if not triplets_path.exists():
+        print("KG가 빌드되지 않았습니다. 먼저 /ai-kg를 실행하세요.")
+        sys.exit(1)
+
+    all_triplets = json.loads(triplets_path.read_text(encoding='utf-8'))
+
+    # approved standardization rename_map 로드 (있으면 동의어 정규화)
+    rename_map = {}
+    approved_path = output_dir / '.standardize_approved.json'
+    if approved_path.exists():
+        approved = json.loads(approved_path.read_text())
+        for pair in approved.get('merged', []):
+            rename_map[pair['b'].lower()] = pair['a']
+
+    # --- 내부 헬퍼 ---
+
+    def _read_frontmatter(text):
+        """YAML frontmatter 파싱. (dict, body_str) 반환."""
+        if not text.startswith('---'):
+            return {}, text
+        end = text.find('\n---', 3)
+        if end == -1:
+            return {}, text
+        fm_raw = text[3:end].strip()
+        body = text[end + 4:]  # '\n---' 이후
+        try:
+            fm = yaml.safe_load(fm_raw) or {}
+        except Exception:
+            fm = {}
+        return fm, body
+
+    def _write_frontmatter(fm_dict, body):
+        """frontmatter dict + body를 하나의 문자열로 직렬화."""
+        fm_str = yaml.dump(fm_dict, allow_unicode=True, default_flow_style=False, sort_keys=False)
+        return f'---\n{fm_str}---{body}'
+
+    def _build_file_entity_index(triplets, rmap):
+        """source_file → set of entities 인덱스 생성. rename_map으로 동의어 정규화."""
+        idx = defaultdict(set)
+        for t in triplets:
+            src = t.get('_source_file', '')
+            if not src or src == 'inferred':
+                continue
+            for field in ('subject', 'object'):
+                raw = t.get(field, '').strip()
+                if raw:
+                    canonical = rmap.get(raw.lower(), raw)
+                    idx[src].add(canonical)
+        return dict(idx)
+
+    def _collect_targets(target_path, vault_root):
+        """target_path가 파일이면 [파일], 디렉토리면 하위 .md 전체."""
+        p = Path(target_path)
+        if not p.is_absolute():
+            p = vault_root / p
+        if p.is_file():
+            return [p]
+        if p.is_dir():
+            return sorted(p.rglob('*.md'))
+        # 상대경로 폴백
+        rel = vault_root / target_path
+        if rel.is_file():
+            return [rel]
+        if rel.is_dir():
+            return sorted(rel.rglob('*.md'))
+        return []
+
+    def _kind_bonus(rel_path, suggest_links_cfg):
+        """파일 경로 기반 kind bonus 반환."""
+        kb = suggest_links_cfg.get('kind_bonus', {})
+        if rel_path.startswith('Wiki/vault') or rel_path.startswith('Wiki/personal') or rel_path.startswith('Wiki/team'):
+            return kb.get('wiki_vault', 0.20)
+        if rel_path.startswith('Wiki/draft'):
+            return kb.get('wiki_draft', 0.10)
+        if rel_path.startswith('Team Management/Decisions'):
+            return kb.get('decisions', 0.15)
+        if rel_path.startswith('Ideas'):
+            return kb.get('ideas', 0.00)
+        return 0.0
+
+    def _score_candidates(target_entities, file_entity_idx, vault_root, suggest_links_cfg, target_rel):
+        """후보 노트를 점수화하여 상위 top_n 반환."""
+        min_score = suggest_links_cfg.get('min_score', 0.15)
+        top_n = suggest_links_cfg.get('top_n', 5)
+        freshness_days = suggest_links_cfg.get('freshness_days', 90)
+        include_ideas = suggest_links_cfg.get('include_ideas_as_candidates', False)
+        now = datetime.now(timezone.utc).timestamp()
+
+        results = []
+        for rel_path, cand_entities in file_entity_idx.items():
+            # 자기 자신 제외
+            if rel_path == target_rel:
+                continue
+            # _generated/ 또는 kg_exclude 제외
+            if '_generated' in rel_path:
+                continue
+            cand_file = vault_root / rel_path
+            if cand_file.exists():
+                try:
+                    cand_text = cand_file.read_text(encoding='utf-8', errors='ignore')
+                    if 'kg_exclude: true' in cand_text:
+                        continue
+                except Exception:
+                    pass
+            # Ideas 후보 포함 여부
+            if rel_path.startswith('Ideas') and not include_ideas:
+                continue
+
+            shared = target_entities & cand_entities
+            union = target_entities | cand_entities
+            if not union:
+                continue
+
+            jaccard = len(shared) / len(union)
+            score = jaccard
+            score += min(len(shared), 10) * 0.05
+            score += _kind_bonus(rel_path, suggest_links_cfg)
+
+            # freshness bonus
+            if cand_file.exists():
+                mtime = cand_file.stat().st_mtime
+                age_days = (now - mtime) / 86400
+                if age_days <= freshness_days:
+                    score += 0.05
+
+            if score < min_score:
+                continue
+
+            # title 추출
+            title = cand_file.stem if cand_file.exists() else Path(rel_path).stem
+            if cand_file.exists():
+                try:
+                    first_lines = cand_file.read_text(encoding='utf-8', errors='ignore')[:500]
+                    for line in first_lines.split('\n'):
+                        if line.startswith('title:'):
+                            title = line.replace('title:', '').strip().strip('"\'')
+                            break
+                except Exception:
+                    pass
+
+            reason_parts = []
+            if shared:
+                reason_parts.append(f"공유 엔티티 {len(shared)}개")
+            kb_val = _kind_bonus(rel_path, suggest_links_cfg)
+            if kb_val > 0:
+                reason_parts.append(f"{'Wiki/vault' if rel_path.startswith('Wiki/vault') or rel_path.startswith('Wiki/personal') or rel_path.startswith('Wiki/team') else 'Wiki/draft' if rel_path.startswith('Wiki/draft') else 'Decisions'} 보너스")
+            results.append((rel_path, score, shared, title, ', '.join(reason_parts)))
+
+        results.sort(key=lambda x: x[1], reverse=True)
+        return results[:top_n]
+
+    def _fallback_target_entities(idea_path, triplets, fuzzy_threshold=80):
+        """KG에 없는 신규 파일용: 본문 단어 vs triplet entity rapidfuzz 매칭."""
+        try:
+            from rapidfuzz import fuzz
+        except ImportError:
+            return set()
+        try:
+            text = idea_path.read_text(encoding='utf-8', errors='ignore')
+        except Exception:
+            return set()
+        # frontmatter 제거 후 본문 단어 추출
+        if text.startswith('---'):
+            end = text.find('\n---', 3)
+            if end != -1:
+                text = text[end + 4:]
+        words = set(re.findall(r'[\w가-힣]{3,}', text))
+        all_entities = set()
+        for t in triplets:
+            for f in ('subject', 'object'):
+                e = t.get(f, '').strip()
+                if e:
+                    all_entities.add(e)
+        matched = set()
+        for entity in all_entities:
+            for word in words:
+                if fuzz.partial_ratio(entity.lower(), word.lower()) >= fuzzy_threshold:
+                    matched.add(entity)
+                    break
+        return matched
+
+    def _update_linked_to(idea_path, suggestions, merge_mode, yes_mode):
+        """frontmatter의 linked_to를 suggestions로 업데이트."""
+        try:
+            text = idea_path.read_text(encoding='utf-8', errors='ignore')
+        except Exception as e:
+            print(f"  [오류] {idea_path}: {e}")
+            return False
+
+        fm, body = _read_frontmatter(text)
+        existing = fm.get('linked_to', '')
+
+        # 기존값 정규화
+        if isinstance(existing, list):
+            existing_list = [str(v) for v in existing if v]
+        elif isinstance(existing, str) and existing.strip():
+            existing_list = [existing.strip()]
+        else:
+            existing_list = []
+
+        new_links = [f'[[{Path(s[0]).stem}]]' for s in suggestions]
+
+        if existing_list and not merge_mode:
+            print(f"  [skip] {idea_path.name}: linked_to에 값이 있습니다. --merge 플래그로 병합 가능.")
+            return False
+
+        if merge_mode:
+            merged = list(dict.fromkeys(existing_list + new_links))
+        else:
+            merged = new_links
+
+        # 확인 없이 적용하지 않을 때
+        if not yes_mode:
+            print(f"\n  변경 대상: {idea_path.relative_to(vault)}")
+            print(f"  현재 linked_to: {existing_list or '(없음)'}")
+            print(f"  새 linked_to: {merged}")
+            answer = input("  적용하시겠습니까? (y/n): ").strip().lower()
+            if answer != 'y':
+                print("  건너뜀.")
+                return False
+
+        fm['linked_to'] = merged
+        new_text = _write_frontmatter(fm, body)
+        idea_path.write_text(new_text, encoding='utf-8')
+        print(f"  [적용] {idea_path.relative_to(vault)}: linked_to = {merged}")
+        return True
+
+    # --- 메인 로직 ---
+
+    suggest_links_cfg = config.get('suggest_links', {})
+
+    # 파일 엔티티 인덱스 구성
+    file_entity_idx = _build_file_entity_index(all_triplets, rename_map)
+
+    # 대상 파일 수집
+    targets = _collect_targets(args.target, vault)
+    if not targets:
+        print(f"[suggest-links] 대상 파일을 찾을 수 없습니다: {args.target}")
+        sys.exit(1)
+
+    results = []
+    applied_count = 0
+
+    for idea_path in targets:
+        try:
+            rel = idea_path.relative_to(vault).as_posix()
+        except ValueError:
+            rel = str(idea_path)
+
+        # 이 파일의 엔티티 집합
+        target_entities = file_entity_idx.get(rel)
+        if not target_entities:
+            # KG에 없는 신규 파일: fallback fuzzy 매칭
+            target_entities = _fallback_target_entities(idea_path, all_triplets)
+
+        if not target_entities:
+            print(f"[suggest-links] {rel}: 엔티티 없음 (건너뜀)")
+            results.append({
+                'idea_path': rel,
+                'target_entities': [],
+                'suggestions': [],
+                'applied': False,
+            })
+            continue
+
+        # rename_map 적용
+        target_entities = {rename_map.get(e.lower(), e) for e in target_entities}
+
+        suggestions = _score_candidates(target_entities, file_entity_idx, vault, suggest_links_cfg, rel)
+
+        if not suggestions:
+            print(f"[suggest-links] {rel}: 후보 없음")
+            results.append({
+                'idea_path': rel,
+                'target_entities': sorted(target_entities),
+                'suggestions': [],
+                'applied': False,
+            })
+            continue
+
+        # 콘솔 출력
+        print(f"\n[suggest-links] {rel}")
+        print(f"  엔티티: {sorted(target_entities)[:5]}{'...' if len(target_entities) > 5 else ''}")
+        print(f"  top-{len(suggestions)} 후보:")
+        for i, (cand_rel, score, shared, title, reason) in enumerate(suggestions, 1):
+            stem = Path(cand_rel).stem
+            print(f"    {i}. [[{stem}]] ({title}) — score={score:.3f} | {reason}")
+            print(f"       공유: {sorted(shared)[:3]}{'...' if len(shared) > 3 else ''}")
+
+        applied = False
+        if args.apply:
+            applied = _update_linked_to(idea_path, suggestions, args.merge, args.yes)
+            if applied:
+                applied_count += 1
+
+        results.append({
+            'idea_path': rel,
+            'target_entities': sorted(target_entities),
+            'suggestions': [
+                {
+                    'rel_path': s[0],
+                    'title': s[3],
+                    'score': round(s[1], 4),
+                    'shared_entities': sorted(s[2]),
+                    'reason': s[4],
+                }
+                for s in suggestions
+            ],
+            'applied': applied,
+        })
+
+    # .suggested_links.json 저장
+    output = {
+        'generated_at': datetime.now(timezone.utc).isoformat(),
+        'results': results,
+    }
+    out_path = output_dir / '.suggested_links.json'
+    out_path.write_text(json.dumps(output, ensure_ascii=False, indent=2), encoding='utf-8')
+    print(f"\n[suggest-links] 완료: {len(results)}개 파일 처리, {applied_count}개 frontmatter 적용")
+    print(f"  → {out_path}")
+
 
 # ---------------------------------------------------------------------------
 # main
@@ -315,12 +1018,20 @@ def main():
     parser.add_argument('--debug', action='store_true', help='Enable debug output')
     parser.add_argument('--no-standardize', action='store_true', help='Disable entity standardization')
     parser.add_argument('--no-inference', action='store_true', help='Disable relationship inference')
-    parser.add_argument('--mode', choices=['prep', 'post-extract', 'finalize'],
-                        help='Harness integration mode: prep/post-extract/finalize')
+    parser.add_argument('--mode', choices=['prep', 'post-extract', 'finalize', 'inject-links', 'expand-nodes', 'enrich-stubs-prep', 'suggest-links'],
+                        help='Harness integration mode: prep/post-extract/finalize/inject-links/expand-nodes/suggest-links')
     parser.add_argument('--output-dir', default=None,
                         help='Output directory for .kg/ harness files')
     parser.add_argument('--update', action='store_true',
                         help='Incremental update: only process changed files')
+    parser.add_argument('--target', type=str, default=None,
+                        help='Target Idea file or directory for suggest-links mode')
+    parser.add_argument('--apply', action='store_true',
+                        help='Update frontmatter linked_to after suggesting links')
+    parser.add_argument('--merge', action='store_true',
+                        help='Preserve existing linked_to values and append new suggestions')
+    parser.add_argument('--yes', action='store_true',
+                        help='Apply all suggestions without user confirmation (use with --apply)')
 
     args = parser.parse_args()
 
@@ -348,6 +1059,34 @@ def main():
             print("Error: --output-dir is required for --mode finalize")
             return
         run_finalize(args, config)
+        return
+    elif args.mode == 'inject-links':
+        if not args.input or not args.output_dir:
+            print("Error: --input and --output-dir are required for --mode inject-links")
+            return
+        run_inject_links(args, config)
+        return
+    elif args.mode == 'expand-nodes':
+        if not args.input or not args.output_dir:
+            print("Error: --input and --output-dir are required for --mode expand-nodes")
+            return
+        run_expand_nodes(args, config)
+        return
+    elif args.mode == 'enrich-stubs-prep':
+        if not args.input or not args.output_dir:
+            print("Error: --input and --output-dir are required for --mode enrich-stubs-prep")
+            return
+        run_enrich_stubs_prep(args, config)
+        return
+    elif args.mode == 'suggest-links':
+        if not args.input or not args.output_dir:
+            print("Error: --input and --output-dir are required for --mode suggest-links")
+            return
+        if not args.target:
+            print("Error: --target is required for --mode suggest-links")
+            print("Usage: --mode suggest-links --target <idea-file-or-directory>")
+            sys.exit(1)
+        run_suggest_links(args, config)
         return
 
     # --- Legacy / non-harness path below (args.mode is None) ---

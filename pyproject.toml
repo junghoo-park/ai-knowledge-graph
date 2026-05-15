@@ -12,7 +12,8 @@ dependencies = [
     "tomli>=2.2.1",
     "python-louvain>=0.16",
     "rapidfuzz>=3.0",
-    "jsonschema>=4.0"
+    "jsonschema>=4.0",
+    "PyYAML>=6.0"
 ]
 
 [build-system]
