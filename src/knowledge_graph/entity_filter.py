@@ -4,6 +4,7 @@ Centralizes noise-entity rejection so the same rules apply across
 prep / post-extract / expand-nodes / synthesize phases.
 """
 import re
+from pathlib import Path
 
 
 # ---------------------------------------------------------------------------
@@ -79,6 +80,46 @@ def is_meaningful(entity: str) -> bool:
         if pat.search(e):
             return False
     return True
+
+
+# ---------------------------------------------------------------------------
+# SYNTHESIZE overwrite guard
+# ---------------------------------------------------------------------------
+# Match `user_edited: true` only inside the YAML frontmatter block that
+# starts at the very first line of the file (`---\n`) and ends at the next
+# `---` line. This avoids body false positives such as code blocks or
+# inline mentions of `user_edited: true`.
+_FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*(?:\n|$)", re.DOTALL)
+_USER_EDITED_RE = re.compile(
+    r"^\s*user_edited\s*:\s*(true|True|TRUE)\s*$",
+    re.MULTILINE,
+)
+
+
+def _is_user_edited(page_path: Path) -> bool:
+    """Return True iff ``page_path`` has ``user_edited: true`` in its YAML
+    frontmatter.
+
+    Used by SYNTHESIZE to skip overwriting human-modified entity pages.
+    Returns False on:
+
+    - non-existent files,
+    - read errors,
+    - files without leading YAML frontmatter,
+    - frontmatter where ``user_edited`` is missing or set to anything
+      other than a truthy literal (``true`` / ``True`` / ``TRUE``).
+    """
+    if not page_path or not page_path.is_file():
+        return False
+    try:
+        text = page_path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    match = _FRONTMATTER_RE.match(text)
+    if not match:
+        return False
+    fm_body = match.group(1)
+    return _USER_EDITED_RE.search(fm_body) is not None
 
 
 def passes_synthesize_filter(
