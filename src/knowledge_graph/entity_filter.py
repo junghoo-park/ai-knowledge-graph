@@ -53,6 +53,9 @@ BLOCK_PATTERNS = (
     re.compile(r"^[\-•·▶▪◆]\s"),            # bullet-leader noise
     re.compile(r"^[^\w가-힣]+$"),            # pure punctuation
     re.compile(r"^\.\w+\("),                 # leading-dot method call only — protects .omc/.kg/.claude
+    re.compile(r"\(\s*\)$"),                 # trailing empty parens → Python function/method name
+    re.compile(r"^(Module|Class|Function|Method|Func):\s"),  # labeled code construct
+    re.compile(r"^_?COMMUNITY_"),                           # graphify community cluster labels
 )
 
 
