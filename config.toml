@@ -16,8 +16,8 @@ apply_transitive = true    # Whether to apply transitive inference rules
 min_shared_entities = 2
 max_links_per_note = 10
 scope = [
-  "Wiki/draft", "Wiki/vault", "Wiki/personal", "Wiki/team",
-  "Team Management/Decisions", "Ideas",
+  "Resources/Knowledge", "Resources/AI",
+  "Areas/Team Management/Decisions", "Resources/Ideas",
 ]
 
 [visualization]
@@ -27,6 +27,10 @@ edge_smooth = false  # Options: false, "dynamic", "continuous", "discrete", "dia
 [graphify]
 # graphify-out/graph.json 경로 목록 (비어있으면 sidecar 비활성)
 graph_json_paths = []
+
+[synthesize]
+min_sources = 3  # 3개 이상 서로 다른 소스 파일에서 등장해야 entity 생성
+min_freq = 5     # triplet 5개 이상이어야 entity 생성
 
 [suggest_links]
 min_score = 0.15

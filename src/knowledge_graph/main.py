@@ -30,11 +30,11 @@ from src.knowledge_graph.prompts import prompt_factory
 # ---------------------------------------------------------------------------
 # Vault scan scope (module-level so prep / post-extract / synthesize share it)
 # ---------------------------------------------------------------------------
-WATCH_DIRS = ['Wiki', 'Team Management', 'Ideas']
+WATCH_DIRS = ['Resources/Knowledge', 'Resources/AI', 'Resources/Ideas', 'Areas/Team Management']
 EXCLUDE_DIRS = {
-    'Team Management/1on1',
-    'Wiki/entities',
-    'Wiki/synthesis',
+    'Areas/Team Management/1on1',
+    'Resources/Knowledge/entities',
+    'Resources/Knowledge/synthesis',
 }
 
 
@@ -92,7 +92,7 @@ def run_prep(args, config):
     if args.update and manifest_path.exists():
         old_manifest = json.loads(manifest_path.read_text())
 
-    # vault prose 전용: Wiki/, Team Management/, Ideas/ 하위 .md만
+    # vault prose 전용: Resources/Knowledge/, Resources/AI/, Resources/Ideas/, Areas/Team Management/ 하위 .md만
     # WATCH_DIRS / EXCLUDE_DIRS는 모듈 레벨 상수 사용 (prep + synthesize 공유)
     md_files = []
     for d in WATCH_DIRS:
@@ -387,11 +387,11 @@ def run_inject_links(args, config):
     THRESHOLD = config.get('inject_links', {}).get('min_shared_entities', 5)
     MAX_LINKS = config.get('inject_links', {}).get('max_links_per_note', 10)
     INJECT_SCOPE = tuple(config.get('inject_links', {}).get('scope', [
-        'Wiki/draft', 'Wiki/vault', 'Wiki/personal', 'Wiki/team',
-        'Team Management/Decisions', 'Ideas',
+        'Resources/Knowledge', 'Resources/AI',
+        'Areas/Team Management/Decisions', 'Resources/Ideas',
     ]))
     EXCLUDE_PREFIXES = tuple(config.get('inject_links', {}).get('exclude_prefixes', [
-        'Wiki/draft/_generated', 'Wiki/draft/_graphify', 'Wiki/draft/_knowledge',
+        '_ai-drafts/_generated', '.graphify', '.harness/knowledge',
     ]))
 
     def _read_note(rel_path: str) -> str:
@@ -483,7 +483,7 @@ def run_inject_links(args, config):
 def run_expand_nodes(args, config):
     """Create generated stubs for leaf entities without corresponding notes.
 
-    Default output is Wiki/draft/_generated/ai-kg/YYYY-MM-DD-{slug}.md with
+    Default output is _ai-drafts/_generated/ai-kg/YYYY-MM-DD-{slug}.md with
     kg_exclude: true so generated nodes do not pollute the visible Obsidian
     graph. Related triplets(≥min_triplets) and source-note links are included.
     """
@@ -494,7 +494,7 @@ def run_expand_nodes(args, config):
 
     vault = Path(args.input)
     output_dir = Path(args.output_dir)
-    draft_root = vault / 'Wiki' / 'draft'
+    draft_root = vault / '_ai-drafts'
     output_subdir = config.get('expand_nodes', {}).get('output_subdir', '_generated/ai-kg').strip('/')
     draft_dir = draft_root if output_subdir in ('', '.') else draft_root / output_subdir
     draft_dir.mkdir(parents=True, exist_ok=True)
@@ -629,13 +629,13 @@ def run_enrich_stubs_prep(args, config):
 
     vault = Path(args.input)
     output_dir = Path(args.output_dir)
-    draft_root = vault / 'Wiki' / 'draft'
+    draft_root = vault / '_ai-drafts'
     output_subdir = config.get('expand_nodes', {}).get('output_subdir', '_generated/ai-kg').strip('/')
     primary = draft_root if output_subdir in ('', '.') else draft_root / output_subdir
     stubs = []
     if primary.exists():
         stubs.extend(primary.rglob('*.md'))
-    # legacy compatibility: old ai-kg stubs may live directly under Wiki/draft
+    # legacy compatibility: old ai-kg stubs may live directly under _ai-drafts
     if draft_root.exists():
         stubs.extend(draft_root.glob('*.md'))
 
@@ -761,13 +761,13 @@ def run_suggest_links(args, config):
     def _kind_bonus(rel_path, suggest_links_cfg):
         """파일 경로 기반 kind bonus 반환."""
         kb = suggest_links_cfg.get('kind_bonus', {})
-        if rel_path.startswith('Wiki/vault') or rel_path.startswith('Wiki/personal') or rel_path.startswith('Wiki/team'):
+        if rel_path.startswith('Resources/Knowledge'):
             return kb.get('wiki_vault', 0.20)
-        if rel_path.startswith('Wiki/draft'):
+        if rel_path.startswith('Resources/AI'):
             return kb.get('wiki_draft', 0.10)
-        if rel_path.startswith('Team Management/Decisions'):
+        if rel_path.startswith('Areas/Team Management/Decisions'):
             return kb.get('decisions', 0.15)
-        if rel_path.startswith('Ideas'):
+        if rel_path.startswith('Resources/Ideas'):
             return kb.get('ideas', 0.00)
         return 0.0
 
@@ -796,7 +796,7 @@ def run_suggest_links(args, config):
                 except Exception:
                     pass
             # Ideas 후보 포함 여부
-            if rel_path.startswith('Ideas') and not include_ideas:
+            if rel_path.startswith('Resources/Ideas') and not include_ideas:
                 continue
 
             shared = target_entities & cand_entities
@@ -836,7 +836,7 @@ def run_suggest_links(args, config):
                 reason_parts.append(f"공유 엔티티 {len(shared)}개")
             kb_val = _kind_bonus(rel_path, suggest_links_cfg)
             if kb_val > 0:
-                reason_parts.append(f"{'Wiki/vault' if rel_path.startswith('Wiki/vault') or rel_path.startswith('Wiki/personal') or rel_path.startswith('Wiki/team') else 'Wiki/draft' if rel_path.startswith('Wiki/draft') else 'Decisions'} 보너스")
+                reason_parts.append(f"{'Resources/Knowledge' if rel_path.startswith('Resources/Knowledge') else 'Resources/AI' if rel_path.startswith('Resources/AI') else 'Decisions'} 보너스")
             results.append((rel_path, score, shared, title, ', '.join(reason_parts)))
 
         results.sort(key=lambda x: x[1], reverse=True)
@@ -1018,7 +1018,7 @@ def run_suggest_links(args, config):
 # ---------------------------------------------------------------------------
 
 def run_synthesize(args, config):
-    """all_triplets.json → Wiki/entities/{slug}.md 생성 (SYNTHESIZE 스텝).
+    """all_triplets.json → Resources/Knowledge/entities/{slug}.md 생성 (SYNTHESIZE 스텝).
 
     - passes_synthesize_filter (min_sources=2, min_freq=3) 통과 엔티티만 처리
     - user_edited: true frontmatter 가진 파일은 skip
@@ -1083,7 +1083,7 @@ def run_synthesize(args, config):
             print(f"  {i:3d}. {e}  (sources={n_src}, triplets={n_trip})")
         return
 
-    entities_dir = vault / 'Wiki' / 'entities'
+    entities_dir = vault / 'Resources' / 'Knowledge' / 'entities'
     entities_dir.mkdir(parents=True, exist_ok=True)
 
     registry_path = vault / '.harness' / 'repo-registry.json'
@@ -1169,7 +1169,7 @@ def run_synthesize(args, config):
             f"canonical_id: {canonical_id or slug}\n"
             "aliases: []\n"
             "user_edited: false\n"
-            "kg_exclude: false\n"
+            "kg_exclude: true\n"
             "---\n"
         )
         body = (
@@ -1207,13 +1207,13 @@ def run_synthesize(args, config):
         "status: active\n"
         "generated_by: ai-kg\n"
         f"updated: {today_str}\n"
-        "kg_exclude: false\n"
+        "kg_exclude: true\n"
         "---\n"
         "\n# Entities Index\n"
         "\nai-kg SYNTHESIZE가 생성한 entity 페이지 목록입니다.\n"
         "\n```dataview\n"
         "TABLE source_count AS \"sources\", updated\n"
-        "FROM \"Wiki/entities\"\n"
+        "FROM \"Resources/Knowledge/entities\"\n"
         "WHERE type = \"entity\"\n"
         "SORT source_count DESC\n"
         "```\n"
@@ -1257,12 +1257,12 @@ def run_absorb_query(args, config):
     """Generate a delta note answering a user query, gated by human approval.
 
     Flow:
-    1. Resolve --entity slug → Wiki/entities/{slug}.md (must exist).
+    1. Resolve --entity slug → Resources/Knowledge/entities/{slug}.md (must exist).
     2. Build a triplet-based (LLM-free) answer for --query.
-    3. Write delta note: Wiki/entities/.delta/{slug}-{timestamp}.md.
+    3. Write delta note: Resources/Knowledge/entities/.delta/{slug}-{timestamp}.md.
     4. Approval gate (unless --auto-approve). On non-interactive stdin → reject.
     5. On approval: append a Query entry under `## Query 축적` in the entity page.
-    6. Append a line to Wiki/entities/log.md.
+    6. Append a line to Resources/Knowledge/entities/log.md.
     """
     from pathlib import Path
     from datetime import datetime
@@ -1276,7 +1276,7 @@ def run_absorb_query(args, config):
 
     vault = Path(args.input)
     output_dir = Path(args.output_dir)
-    entities_dir = vault / 'Wiki' / 'entities'
+    entities_dir = vault / 'Resources' / 'Knowledge' / 'entities'
     if not entities_dir.exists():
         print(f"[absorb-query] {entities_dir} 없음. 먼저 --mode synthesize 실행 필요.")
         sys.exit(1)
@@ -1288,7 +1288,7 @@ def run_absorb_query(args, config):
     page_path = entities_dir / f'{slug}.md'
     if not page_path.exists():
         print(f"[absorb-query] entity page 없음: {page_path.relative_to(vault)}")
-        print(f"  사용 가능한 slug 예시: ls Wiki/entities/*.md")
+        print(f"  사용 가능한 slug 예시: ls Resources/Knowledge/entities/*.md")
         sys.exit(1)
 
     triplets_path = output_dir / '.all_triplets.json'
@@ -1402,8 +1402,8 @@ def run_lint(args, config):
 
     Checks (warnings/errors):
     1. Entities currently failing passes_synthesize_filter (noise warning).
-    2. Wiki/entities/*.md files lacking `generated_by: ai-kg` (external insertion).
-    3. EXCLUDE_DIRS coverage (Wiki/entities, Wiki/synthesis must be excluded).
+    2. Resources/Knowledge/entities/*.md files lacking `generated_by: ai-kg` (external insertion).
+    3. EXCLUDE_DIRS coverage (Resources/Knowledge/entities, Resources/Knowledge/synthesis must be excluded).
     4. canonical_id collisions across entity pages.
     5. user_edited:true count (info).
 
@@ -1415,13 +1415,13 @@ def run_lint(args, config):
 
     vault = Path(args.input)
     output_dir = Path(args.output_dir)
-    entities_dir = vault / 'Wiki' / 'entities'
+    entities_dir = vault / 'Resources' / 'Knowledge' / 'entities'
 
     warnings = 0
     errors = 0
 
     # Check 3 (always available): EXCLUDE_DIRS coverage
-    required_excludes = {'Wiki/entities', 'Wiki/synthesis'}
+    required_excludes = {'Resources/Knowledge/entities', 'Resources/Knowledge/synthesis'}
     missing = required_excludes - set(EXCLUDE_DIRS)
     if missing:
         print(f"[ERROR] EXCLUDE_DIRS 누락: {sorted(missing)}")
@@ -1572,7 +1572,7 @@ def main():
     parser.add_argument('--query', type=str, default=None,
                         help='absorb-query mode: user question to absorb into the entity page')
     parser.add_argument('--entity', type=str, default=None,
-                        help='absorb-query mode: target entity name (slugified into Wiki/entities/<slug>.md)')
+                        help='absorb-query mode: target entity name (slugified into Resources/Knowledge/entities/<slug>.md)')
     parser.add_argument('--auto-approve', action='store_true',
                         help='absorb-query mode: skip human approval gate (CI/testing only)')
 

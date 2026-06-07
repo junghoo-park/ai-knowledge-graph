@@ -10,7 +10,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VAULT="/Users/a202205003/Documents/Jay's Obsidian"
+VAULT="/Users/a202205003/Documents/think-vault"
 OUTPUT_DIR="$VAULT/.kg"
 PYTHON="$SCRIPT_DIR/.venv/bin/python"
 

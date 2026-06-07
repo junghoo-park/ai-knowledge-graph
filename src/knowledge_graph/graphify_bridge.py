@@ -2,7 +2,7 @@
 
 Phase 1 design (spec: docs/superpowers/specs/2026-05-15-ai-kg-synthesize-design.md):
 
-- SYNTHESIZE writes per-entity pages in ``Wiki/entities/``.
+- SYNTHESIZE writes per-entity pages in ``Resources/Knowledge/entities/``.
 - Each entity page renders a ``## Code Repos`` section linking to graphify
   graphs in registered repos.
 - This module is the policy boundary: read-only (``trust: recall_only``),
