@@ -93,7 +93,7 @@ def run_prep(args, config):
     if args.update and manifest_path.exists():
         old_manifest = json.loads(manifest_path.read_text())
 
-    # vault prose 전용: Resources/Knowledge/, Resources/AI/, Resources/Ideas/, Areas/Team Management/ 하위 .md만
+    # vault prose 전용: Resources/Knowledge/, Resources/Ideas/, Areas/Team Management/ 하위 .md만
     # WATCH_DIRS / EXCLUDE_DIRS는 모듈 레벨 상수 사용 (prep + synthesize 공유)
     md_files = []
     for d in WATCH_DIRS:
@@ -388,7 +388,7 @@ def run_inject_links(args, config):
     THRESHOLD = config.get('inject_links', {}).get('min_shared_entities', 5)
     MAX_LINKS = config.get('inject_links', {}).get('max_links_per_note', 10)
     INJECT_SCOPE = tuple(config.get('inject_links', {}).get('scope', [
-        'Resources/Knowledge', 'Resources/AI',
+        'Resources/Knowledge',
         'Areas/Team Management/Decisions', 'Resources/Ideas',
     ]))
     EXCLUDE_PREFIXES = tuple(config.get('inject_links', {}).get('exclude_prefixes', [

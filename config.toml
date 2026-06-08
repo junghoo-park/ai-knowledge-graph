@@ -16,8 +16,7 @@ apply_transitive = true    # Whether to apply transitive inference rules
 min_shared_entities = 2
 max_links_per_note = 10
 scope = [
-  "Resources/Knowledge", "Resources/AI",
-  "Areas/Team Management/Decisions", "Resources/Ideas",
+  "Resources/Knowledge", "Areas/Team Management/Decisions", "Resources/Ideas",
 ]
 
 [visualization]
