@@ -30,11 +30,12 @@ from src.knowledge_graph.prompts import prompt_factory
 # ---------------------------------------------------------------------------
 # Vault scan scope (module-level so prep / post-extract / synthesize share it)
 # ---------------------------------------------------------------------------
-WATCH_DIRS = ['Resources/Knowledge', 'Resources/AI', 'Resources/Ideas', 'Areas/Team Management']
+WATCH_DIRS = ['Resources/Knowledge', 'Resources/Ideas', 'Areas/Team Management']
 EXCLUDE_DIRS = {
     'Areas/Team Management/1on1',
     'Resources/Knowledge/entities',
     'Resources/Knowledge/synthesis',
+    'Resources/Knowledge/code-kg',  # graphify 파생 code 요약 — graphify 도메인, ai-kg prose 대상 아님
 }
 
 
