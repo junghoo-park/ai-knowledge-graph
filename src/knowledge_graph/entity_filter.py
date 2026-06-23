@@ -34,6 +34,24 @@ ENTITY_BLOCKLIST = frozenset({
 
 
 # ---------------------------------------------------------------------------
+# Short-entity allowlist — genuine domain acronyms that are < 4 chars and would
+# otherwise be dropped by the `len < 4` floor. Curated set of known mixed-case /
+# edge acronyms that are significant hubs in this vault. The all-caps acronym
+# pattern (see `_ACRONYM_RE`) also rescues short tokens; this list covers
+# acronyms regardless of digit/letter mix that the user has explicitly approved.
+# ---------------------------------------------------------------------------
+SHORT_ENTITY_ALLOWLIST = frozenset({
+    "ODS", "OM", "BQ", "DG", "DE", "KG", "CDC", "GX", "WIF", "VD",
+    "OTP", "PII", "RDB", "WAL", "DAG", "GCS", "IAM", "PK", "FK", "CI", "CD",
+})
+
+# All-caps acronym shape: 2-3 chars, starts with an uppercase letter, all
+# uppercase alphanumerics (e.g. ODS, OM, BQ, S3, GX). Lets genuine short
+# acronyms through the `len < 4` floor without loosening it for noise.
+_ACRONYM_RE = re.compile(r"[A-Z][A-Z0-9]{1,2}")
+
+
+# ---------------------------------------------------------------------------
 # Regex-based rejections
 # IMPORTANT: dot-leading pattern requires the trailing `\(` so that
 # real paths like `.omc`, `.kg`, `.claude` are NOT filtered out — only
@@ -76,6 +94,13 @@ def is_meaningful(entity: str) -> bool:
     if re.fullmatch(r"\.[\w-]{2,}", e):
         return True
     if len(e) < 4:
+        # Relax the length floor for GENUINE short acronyms only. A bare token
+        # passes if EITHER it is an all-caps acronym (2-3 chars, e.g. ODS, OM,
+        # BQ, S3, GX) OR it is in the curated SHORT_ENTITY_ALLOWLIST (known
+        # mixed/edge acronyms). fullmatch keeps this tight — surrounding /
+        # compound forms and Korean short words (전체, 원인) do NOT pass.
+        if _ACRONYM_RE.fullmatch(e) or e in SHORT_ENTITY_ALLOWLIST:
+            return True
         return False
     if e.lower() in ENTITY_BLOCKLIST:
         return False
