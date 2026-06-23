@@ -1,8 +1,10 @@
 """Entity standardization and relationship inference for knowledge graphs."""
 import re
+import unicodedata
 from collections import defaultdict
 # call_llm removed in harness-integration
 from src.knowledge_graph.prompts import prompt_factory
+from src.knowledge_graph import entity_filter
 
 def limit_predicate_length(predicate, max_words=3):
     """
@@ -665,4 +667,280 @@ def _infer_relationships_by_lexical_similarity(entities, triples):
                 })
     
     print(f"Inferred {len(new_triples)} relationships based on lexical similarity")
+    return new_triples
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 — coverage lever: member->canonical PROJECTION (config-driven).
+#
+# Rationale (validated by measurement on the real graph): hubs FRAGMENT across
+# surface forms (dp-dev-composer, 운영계 dpe-prd-composer-etl, ...) so each form
+# alone misses the synthesize gate (min_sources>=2, min_freq>=3). Collapsing the
+# *non-version* surface forms onto a single canonical flips the hub to eligible.
+#
+# This is a PROJECTION (many members -> one canonical), NOT a pairwise fuzzy
+# merge. The old fuzz.partial_ratio O(n^2) approach was both garbage-producing
+# and self-contradictory: any discriminator guard strong enough to protect
+# 1.12.8 vs 1.12.9 also blocks OpenMetadata <-> OpenMetadata-1.12.8 base
+# consolidation. Projection sidesteps that: the family regex pulls every member
+# in, and the discriminator guard only holds back the *versioned* members.
+# ---------------------------------------------------------------------------
+
+# Generic Korean/English structural stopwords that survive is_meaningful (len>=4
+# or not in its blocklist) but carry no entity identity. Standalone, these must
+# never seed a normalized-equality group nor a review pair.
+_STANDARDIZE_STOPWORDS = frozenset({
+    # Korean generic structural words
+    '전체', '원인', '결정', '단계', '목적', '방법', '대상', '기준', '내용',
+    '결과', '문제', '상태', '구조', '설정', '확인', '적용', '변경', '관련',
+    '사용', '필요', '경우', '추가', '제거', '수정', '생성', '삭제',
+    # English generic words
+    'me', 'it', 'the', 'this', 'that', 'these', 'those', 'thing', 'things',
+    'item', 'items', 'value', 'values', 'note', 'notes', 'data', 'info',
+})
+
+
+def _std_norm(s: str) -> str:
+    """NFKC + lowercase + whitespace-collapse for comparison/grouping."""
+    if not s:
+        return ''
+    s = unicodedata.normalize('NFKC', s).lower()
+    s = re.sub(r'\s+', ' ', s).strip()
+    return s
+
+
+def _std_norm_stripped(s: str) -> str:
+    """`_std_norm` with generic stopword tokens stripped, used for the REVIEW
+    band's fuzzy comparison and token bucketing. Keeps single-space separation
+    between content tokens (token_sort_ratio is order-insensitive anyway)."""
+    norm = _std_norm(s)
+    if not norm:
+        return ''
+    toks = [t for t in norm.split(' ') if t and t not in _STANDARDIZE_STOPWORDS]
+    return ' '.join(toks)
+
+
+def _std_equality_key(s: str) -> str:
+    """Grouping key for the AUTO exact-normalized-equality band.
+
+    NFKC + lowercase + stopword-strip + remove ALL inter-token whitespace, so
+    'BigQuery' / 'big query' / 'BIGQUERY' (and 'open metadata' / 'openmetadata')
+    collapse to one canonical. Whitespace removal here is bounded to the
+    high-precision equality grouping; the fuzzy REVIEW band still uses the
+    single-space `_std_norm_stripped` form."""
+    norm = _std_norm(s)
+    if not norm:
+        return ''
+    toks = [t for t in norm.split(' ') if t and t not in _STANDARDIZE_STOPWORDS]
+    return ''.join(toks)
+
+
+def _discriminators(s: str) -> frozenset:
+    """Extract version/ticket/step/trailing-int discriminators from a surface
+    form. Used by (a) the family version_split guard — an entity carrying any
+    discriminator is NOT projected onto a bare canonical — and (b) the REVIEW
+    guard — a fuzzy pair is never surfaced across differing discriminators.
+    """
+    if not s:
+        return frozenset()
+    out = set()
+    out |= set(re.findall(r'DPD-\d+', s))                 # Jira tickets
+    out |= {m.group(0) for m in re.finditer(r'\d+\.\d+\.\d+', s)}  # semver
+    out |= {m.lower().replace(' ', '') for m in re.findall(r'step\s*\d+', s, re.IGNORECASE)}
+    m = re.search(r'(?<!\d)(\d+)\s*$', s)                 # standalone trailing int
+    if m:
+        out.add(m.group(1))
+    return frozenset(out)
+
+
+def _std_prefilter(entities, triplets):
+    """Keep only entities that clear is_meaningful, are not generic stopwords,
+    and are length>=4. Returns (kept_list, freq_dict) where freq_dict maps the
+    entity surface form -> triplet occurrence count (used to pick canonicals)."""
+    freq = defaultdict(int)
+    for t in triplets:
+        subj = t.get('subject')
+        obj = t.get('object')
+        if subj:
+            freq[subj] += 1
+        if obj:
+            freq[obj] += 1
+
+    kept = []
+    for e in entities:
+        if not e:
+            continue
+        es = e.strip()
+        if len(es) < 4:
+            continue
+        if _std_norm(es) in _STANDARDIZE_STOPWORDS:
+            continue
+        if not entity_filter.is_meaningful(es):
+            continue
+        kept.append(es)
+    return kept, freq
+
+
+def _compile_families(config):
+    """Read [standardization].families from config into a list of
+    {canonical, regex, version_split} dicts. Invalid regexes are skipped."""
+    out = []
+    fams = (config or {}).get('standardization', {}).get('families', []) or []
+    for fam in fams:
+        canonical = (fam or {}).get('canonical')
+        pattern = (fam or {}).get('match')
+        if not canonical or not pattern:
+            continue
+        try:
+            rx = re.compile(pattern)
+        except re.error:
+            continue
+        out.append({
+            'canonical': canonical,
+            'regex': rx,
+            'version_split': bool(fam.get('version_split', False)),
+        })
+    return out
+
+
+def build_standardization_candidates(entities, triplets, config):
+    """Build member->canonical standardization candidates (coverage lever).
+
+    Args:
+        entities: iterable of entity surface forms (subjects/objects).
+        triplets: list of SPO dicts (for frequency-based canonical selection).
+        config:   loaded config dict; reads [standardization].families and
+                  [standardization].review_threshold.
+
+    Returns:
+        {"auto": [...], "review": [...], "hidden": [...]} where each pair is
+        {"a": canonical, "b": variant, "reason": "..."}.
+
+        - auto:   safe to apply (exact-normalized equality + family projection).
+        - review: human-gated fuzzy near-matches (NEVER auto-applied).
+        - hidden: reserved (always []).
+
+    Does NOT call the dead `standardize_entities`. Projection only; pairwise
+    fuzzy matches are confined to the REVIEW band and never auto-applied.
+    """
+    review_threshold = (config or {}).get('standardization', {}).get('review_threshold', 88)
+
+    kept, freq = _std_prefilter(set(entities), triplets)
+    families = _compile_families(config)
+
+    auto = []
+    auto_pairs_seen = set()   # (canonical, variant) dedup
+    projected = set()         # entities already claimed by AUTO (skip in REVIEW)
+
+    def _emit_auto(canonical, variant, reason):
+        if canonical == variant:
+            return
+        key = (canonical, variant)
+        if key in auto_pairs_seen:
+            return
+        auto_pairs_seen.add(key)
+        auto.append({'a': canonical, 'b': variant, 'reason': reason})
+        projected.add(variant)
+
+    # --- AUTO band (a): exact-normalized equality -----------------------------
+    norm_groups = defaultdict(list)
+    for e in kept:
+        nk = _std_equality_key(e)
+        if not nk:
+            continue
+        norm_groups[nk].append(e)
+    for nk, variants in norm_groups.items():
+        uniq = list(dict.fromkeys(variants))
+        if len(uniq) < 2:
+            continue
+        # canonical = most frequent surface form (tie-break: shorter, then sorted)
+        canonical = sorted(uniq, key=lambda x: (-freq.get(x, 0), len(x), x))[0]
+        for v in uniq:
+            _emit_auto(canonical, v, 'exact-normalized-equality')
+
+    # --- AUTO band (b): family projection ------------------------------------
+    multi_family_skips = 0
+    for e in kept:
+        hits = [fam for fam in families if fam['regex'].search(e)]
+        if len(hits) > 1:
+            multi_family_skips += 1
+            continue
+        if len(hits) != 1:
+            continue
+        fam = hits[0]
+        canonical = fam['canonical']
+        # version_split: an entity carrying a discriminator (version/ticket/step/
+        # trailing int) must NOT be projected onto the bare canonical.
+        if fam['version_split'] and _discriminators(e):
+            continue
+        if _std_norm(e) == _std_norm(canonical):
+            continue
+        _emit_auto(canonical, e, f'family:{canonical}')
+
+    if multi_family_skips:
+        print(f"[standardize] {multi_family_skips} entities skipped (matched >1 family, ambiguous)")
+
+    # --- REVIEW band: human-gated fuzzy near-matches --------------------------
+    # Confined to entities NOT already claimed by AUTO. Bucketed by shared token
+    # to avoid the full O(n^2) scan; guarded by discriminator equality so a merge
+    # is NEVER surfaced across differing version/ticket/step.
+    from rapidfuzz import fuzz
+
+    review = []
+    review_pairs_seen = set()
+
+    review_pool = [e for e in kept if e not in projected]
+    # token bucket: entity -> normalized tokens; index token -> entities
+    norm_cache = {e: _std_norm_stripped(e) for e in review_pool}
+    discr_cache = {e: _discriminators(e) for e in review_pool}
+    token_index = defaultdict(set)
+    for e in review_pool:
+        toks = [t for t in norm_cache[e].split(' ') if len(t) >= 3]
+        first = norm_cache[e].split(' ')[0] if norm_cache[e] else ''
+        if first:
+            token_index[first].add(e)
+        for t in toks:
+            token_index[t].add(e)
+
+    candidate_pairs = set()
+    for _tok, members in token_index.items():
+        members = list(members)
+        if len(members) < 2 or len(members) > 200:  # cap pathological buckets
+            continue
+        for i in range(len(members)):
+            for j in range(i + 1, len(members)):
+                a, b = members[i], members[j]
+                candidate_pairs.add(tuple(sorted((a, b))))
+
+    for a, b in candidate_pairs:
+        na, nb = norm_cache[a], norm_cache[b]
+        if not na or not nb:
+            continue
+        # discriminator guard: never surface a cross-version/ticket/step merge.
+        if discr_cache[a] != discr_cache[b]:
+            continue
+        la, lb = len(na), len(nb)
+        if la == 0 or lb == 0:
+            continue
+        if min(la, lb) / max(la, lb) < 0.5:
+            continue
+        score = fuzz.token_sort_ratio(na, nb)
+        if score < review_threshold:
+            continue
+        # orient: longer/more-frequent surface form as `a` (canonical-ish)
+        if (freq.get(a, 0), len(a)) >= (freq.get(b, 0), len(b)):
+            canonical, variant = a, b
+        else:
+            canonical, variant = b, a
+        key = (canonical, variant)
+        if key in review_pairs_seen:
+            continue
+        review_pairs_seen.add(key)
+        review.append({
+            'a': canonical,
+            'b': variant,
+            'reason': f'fuzzy:token_sort_ratio={int(score)}',
+        })
+
+    return {'auto': auto, 'review': review, 'hidden': []}
     return new_triples 

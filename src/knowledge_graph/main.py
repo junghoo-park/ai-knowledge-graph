@@ -13,7 +13,7 @@ from src.knowledge_graph.config import load_config
 from src.knowledge_graph.llm import extract_json_from_text
 from src.knowledge_graph.visualization import visualize_knowledge_graph, sample_data_visualization
 from src.knowledge_graph.text_utils import chunk_text
-from src.knowledge_graph.entity_standardization import standardize_entities, infer_relationships, limit_predicate_length
+from src.knowledge_graph.entity_standardization import infer_relationships, limit_predicate_length
 from src.knowledge_graph.entity_filter import (
     is_meaningful,
     passes_synthesize_filter,
@@ -21,6 +21,9 @@ from src.knowledge_graph.entity_filter import (
     compute_trust_score,
     extract_latest_source_date,
     detect_superseded,
+    is_excluded_source,
+    note_has_kg_exclude,
+    EXCLUDE_DIR_PREFIXES,
 )
 from src.knowledge_graph.graphify_bridge import GraphifyBridge
 from src.knowledge_graph.canonical_id import slugify, AliasIndex
@@ -31,12 +34,128 @@ from src.knowledge_graph.prompts import prompt_factory
 # Vault scan scope (module-level so prep / post-extract / synthesize share it)
 # ---------------------------------------------------------------------------
 WATCH_DIRS = ['Resources/Knowledge', 'Resources/Ideas', 'Areas/Team Management']
-EXCLUDE_DIRS = {
-    'Areas/Team Management/1on1',
-    'Resources/Knowledge/entities',
-    'Resources/Knowledge/synthesis',
-    'Resources/Knowledge/code-kg',  # graphify 파생 code 요약 — graphify 도메인, ai-kg prose 대상 아님
-}
+# Single source of truth lives in entity_filter.EXCLUDE_DIR_PREFIXES. EXCLUDE_DIRS
+# is kept as a module alias so existing consumers (e.g. run_lint coverage check)
+# keep working without duplicating the prefix list.
+EXCLUDE_DIRS = set(EXCLUDE_DIR_PREFIXES)
+
+
+def _chunk_id(rel: str, i: int) -> str:
+    """Stable, content-addressed chunk id for source-relative path + per-file index.
+
+    Deterministic for a given (rel, i); changes if either differs. Replaces the
+    old positional `chunk_{global_idx:04d}` scheme so chunk ids do not drift when
+    unrelated files are added/removed/reordered.
+    """
+    import hashlib
+    return 'chunk_' + hashlib.md5(f"{rel}\x00{i}".encode()).hexdigest()[:12]
+
+
+# ---------------------------------------------------------------------------
+# Fail-closed graph-state invariants (code-level preconditions, not SKILL docs)
+# ---------------------------------------------------------------------------
+# Codex HIGH: post-extract/finalize/synthesize/inject-links/suggest-links/
+# absorb-query/expand-nodes used to trust whatever .all_triplets.json / .spo/
+# happened to be on disk. A partial extract (.spo subset of .chunks) silently
+# finalized an incomplete graph, and a triplet sourced from an excluded/
+# kg_exclude note silently leaked into user-facing entity pages. These two
+# guards turn both into hard refusals before any consumer proceeds.
+
+def assert_chunk_spo_parity(output_dir):
+    """Refuse to proceed unless .spo chunk set == .chunks.json chunk set.
+
+    A mismatch means the extraction step did not produce exactly one SPO file
+    per planned chunk (partial / stale extract). Finalizing on top of that mints
+    an incomplete graph, so we exit rather than silently emit it.
+    """
+    from pathlib import Path
+    output_dir = Path(output_dir)
+    chunks = json.loads((output_dir / '.chunks.json').read_text())['chunks']
+    chunk_ids = {c['chunk_id'] for c in chunks}
+    spo_ids = {f.stem for f in (output_dir / '.spo').glob('chunk_*.json')}
+    missing, extra = chunk_ids - spo_ids, spo_ids - chunk_ids
+    if missing or extra:
+        sys.exit(
+            f"[invariant] .spo != .chunks (missing={len(missing)} extra={len(extra)}). "
+            "Re-run EXTRACT; do not finalize a partial graph."
+        )
+
+
+def load_clean_graph_state(output_dir, vault):
+    """Load .all_triplets.json, FAIL CLOSED if any triplet comes from an
+    excluded/kg_exclude source.
+
+    This is the single trusted entry point for reading the graph triplets in
+    every user-facing consumer (finalize/synthesize/expand-nodes/absorb-query).
+    prep already excludes these sources, so a hit here is a REGRESSION, not a
+    routine condition — we exit instead of silently filtering, so the leak is
+    surfaced and fixed at its source rather than papered over downstream.
+    """
+    from pathlib import Path
+    output_dir = Path(output_dir)
+    vault = Path(vault)
+    trips = json.loads((output_dir / '.all_triplets.json').read_text())
+    bad = [
+        t for t in trips
+        if is_excluded_source(t.get('_source_file', ''))
+        or note_has_kg_exclude(vault / (t.get('_source_file') or 'x'))
+    ]
+    if bad:
+        srcs = sorted({t.get('_source_file', '') for t in bad})[:5]
+        sys.exit(
+            f"[privacy] {len(bad)} triplets from EXCLUDED sources in graph "
+            f"(e.g. {srcs}). Rebuild from prep — do not emit."
+        )
+
+    # Apply the approved standardization rename map (transitive-closure-safe) so
+    # every consumer reads CONSOLIDATED triplets from this single trusted point.
+    # Without this, hub consolidation (e.g. "ods_* 인제스천 DAG" -> "ODS") only
+    # reached graph.json (finalize) and never the synthesize/expand/absorb
+    # eligibility gates, leaving hubs fragmented. Renaming subject/object does
+    # NOT touch _source_file, so it cannot affect the privacy check above — that
+    # is why the privacy gate stays FIRST and unchanged.
+    approved_path = output_dir / '.standardize_approved.json'
+    if approved_path.exists():
+        approved = json.loads(approved_path.read_text())
+        rename_map = {}
+        for pair in approved.get('merged', []):
+            rename_map[pair['b'].lower()] = pair['a']
+        rename_map = _resolve_rename_map(rename_map)
+        for t in trips:
+            t['subject'] = rename_map.get(t['subject'].lower(), t['subject'])
+            t['object'] = rename_map.get(t['object'].lower(), t['object'])
+
+    return trips
+
+
+def _resolve_rename_map(raw_map, max_iters=10):
+    """Resolve a {variant_lower: canonical} map to its transitive closure.
+
+    The standardization auto band can chain (b->a, c->b); applying the map once
+    would leave c pointing at b instead of the terminal canonical a. Follow each
+    value to a fixpoint (cycle-capped) so every key maps to its terminal
+    canonical in a single pass.
+
+    Keys are lowercased variant surface forms; values are canonical surface
+    forms (original case). Lookups chain on value.lower().
+    """
+    resolved = {}
+    for key, val in raw_map.items():
+        seen = {key}
+        terminal = val
+        for _ in range(max_iters):
+            nxt = raw_map.get(terminal.lower())
+            if nxt is None or nxt == terminal:
+                break
+            if nxt.lower() in seen:
+                print(f"[standardize] rename cycle detected at '{terminal}' -> '{nxt}'; stopping")
+                break
+            seen.add(nxt.lower())
+            terminal = nxt
+        else:
+            print(f"[standardize] rename chain exceeded {max_iters} hops from '{key}'; using '{terminal}'")
+        resolved[key] = terminal
+    return resolved
 
 
 def process_with_llm(config, input_text, debug=False):
@@ -82,29 +201,63 @@ def run_prep(args, config):
     import hashlib
     from pathlib import Path
 
+    import shutil
+
     input_path = Path(args.input)
     output_dir = Path(args.output_dir or (str(input_path) + '/.kg'))
     output_dir.mkdir(parents=True, exist_ok=True)
     spo_dir = output_dir / '.spo'
     spo_dir.mkdir(exist_ok=True)
 
+    # Clear stale per-chunk SPO state so a previous run's extractions cannot
+    # survive into this build (the chunk-id scheme changed and incremental
+    # drift was the root bug — always start from a clean .spo/).
+    cleared_spo = 0
+    for old in spo_dir.glob('chunk_*.json'):
+        try:
+            old.unlink()
+            cleared_spo += 1
+        except OSError:
+            pass
+
+    # Delete the orphan .spo_input/ dir entirely if present (verified: zero
+    # source references anywhere — leftover state from an earlier pipeline).
+    spo_input_dir = output_dir / '.spo_input'
+    if spo_input_dir.is_dir():
+        shutil.rmtree(spo_input_dir, ignore_errors=True)
+        print("[prep] removed orphan .spo_input/")
+    if cleared_spo:
+        print(f"[prep] cleared {cleared_spo} stale .spo/chunk_*.json")
+
+    # DEFER --update: incremental drift was the root bug; a full build over ~65
+    # notes is cheap. Keep the flag accepted but always do a FULL build.
+    if args.update:
+        print("[prep] NOTE: --update (incremental) is deferred — doing a FULL build anyway.")
+    force_full = True
+
     manifest_path = output_dir / '.source_manifest.json'
     old_manifest = {}
-    if args.update and manifest_path.exists():
+    if args.update and not force_full and manifest_path.exists():
         old_manifest = json.loads(manifest_path.read_text())
 
     # vault prose 전용: Resources/Knowledge/, Resources/Ideas/, Areas/Team Management/ 하위 .md만
-    # WATCH_DIRS / EXCLUDE_DIRS는 모듈 레벨 상수 사용 (prep + synthesize 공유)
+    # 제외 규칙(단일 진실): entity_filter.is_excluded_source (경로 prefix, privacy 포함)
+    #                    + note_has_kg_exclude (frontmatter kg_exclude: true).
+    # Privacy dir(Hiring/Performance/1on1)는 kg_exclude가 없으므로 prefix 게이트가 유일한 차단선 → fail-closed.
     md_files = []
+    excluded_count = 0
     for d in WATCH_DIRS:
         p = input_path / d
         if not p.exists():
             continue
         for f in p.rglob('*.md'):
             rel = f.relative_to(input_path).as_posix()
-            if any(rel.startswith(ex) for ex in EXCLUDE_DIRS):
+            if is_excluded_source(rel) or note_has_kg_exclude(input_path / rel):
+                excluded_count += 1
                 continue
             md_files.append(f)
+    if excluded_count:
+        print(f"[prep] excluded {excluded_count} files (privacy prefix or kg_exclude: true)")
 
     # manifest 생성
     new_manifest = {}
@@ -118,10 +271,11 @@ def run_prep(args, config):
     modified = [k for k in new_manifest if k in old_manifest and new_manifest[k]['sha'] != old_manifest[k]['sha']]
     deleted = [k for k in old_manifest if k not in new_manifest]
 
-    if args.update:
+    if args.update and not force_full:
         to_process = added + modified
         print(f"[prep] added={len(added)} modified={len(modified)} deleted={len(deleted)}")
     else:
+        # Always-full build (incremental deferred).
         to_process = list(new_manifest.keys())
         deleted = []
         print(f"[prep] full build: {len(to_process)} files")
@@ -135,20 +289,17 @@ def run_prep(args, config):
     overlap = config.get('chunking', {}).get('overlap', 150)
 
     all_chunks = []
-    chunk_idx = 0
     for rel in to_process:
         f = input_path / rel
         text = f.read_text(encoding='utf-8', errors='ignore')
         chunks = chunk_text(text, chunk_size=chunk_size, overlap=overlap)
         for i, chunk in enumerate(chunks):
-            chunk_id = f'chunk_{chunk_idx:04d}'
             all_chunks.append({
-                'chunk_id': chunk_id,
+                'chunk_id': _chunk_id(rel, i),
                 'source_file': rel,
                 'chunk_index': i,
                 'text': chunk
             })
-            chunk_idx += 1
 
     chunks_out = {'chunks': all_chunks, 'deleted_files': deleted}
     (output_dir / '.chunks.json').write_text(json.dumps(chunks_out, ensure_ascii=False, indent=2))
@@ -166,6 +317,11 @@ def run_post_extract(args, config):
     from pathlib import Path
     output_dir = Path(args.output_dir)
     spo_dir = output_dir / '.spo'
+
+    # Fail-closed: refuse to assemble triplets unless EXTRACT produced exactly
+    # one SPO file per planned chunk. A partial .spo set would silently yield a
+    # truncated graph downstream.
+    assert_chunk_spo_parity(output_dir)
 
     # chunk_*.json 수집
     spo_files = sorted(spo_dir.glob('chunk_*.json'))
@@ -188,38 +344,33 @@ def run_post_extract(args, config):
     if failed:
         print(f"[post-extract] 경고: {len(failed)}개 chunk 실패 (partial 그래프)")
 
-    # rapidfuzz standardization
+    # Standardization (coverage lever): member->canonical PROJECTION.
+    # Replaces the old fuzz.partial_ratio O(n^2) pairwise scan (garbage-producing
+    # AND inert). build_standardization_candidates returns auto/review/hidden:
+    #   - auto   -> .standardize_approved.json {"merged":[...]}  (APPLIED on finalize)
+    #   - all 3  -> .standardize_candidates.json                 (audit + human review)
+    # Deferred --update means every run is a full rebuild with backups, so
+    # auto-applying the auto band is safe; the candidates file records all bands
+    # (incl. provenance reasons) for audit and SKILL human-review of `review`.
     try:
-        from rapidfuzz import fuzz
-        STRONG = config.get('standardization', {}).get('strong_threshold', 92)
-        REVIEW = config.get('standardization', {}).get('review_threshold', 80)
+        from src.knowledge_graph.entity_standardization import build_standardization_candidates
 
         entities = list(set(
             [t['subject'] for t in all_triplets] + [t['object'] for t in all_triplets]
         ))
+        bands = build_standardization_candidates(entities, all_triplets, config)
 
-        strong_pairs = []
-        review_pairs = []
-        seen = set()
-        for i, a in enumerate(entities):
-            for j, b in enumerate(entities):
-                if i >= j:
-                    continue
-                key = tuple(sorted([a, b]))
-                if key in seen:
-                    continue
-                seen.add(key)
-                score = fuzz.partial_ratio(a.lower(), b.lower())
-                if score >= STRONG:
-                    strong_pairs.append({'a': a, 'b': b, 'score': score})
-                elif score >= REVIEW:
-                    review_pairs.append({'a': a, 'b': b, 'score': score})
-
-        candidates = {'strong': strong_pairs, 'review': review_pairs, 'hidden': []}
-        (output_dir / '.standardize_candidates.json').write_text(
-            json.dumps(candidates, ensure_ascii=False, indent=2)
+        approved = {'merged': [{'a': p['a'], 'b': p['b']} for p in bands['auto']]}
+        (output_dir / '.standardize_approved.json').write_text(
+            json.dumps(approved, ensure_ascii=False, indent=2)
         )
-        print(f"[post-extract] standardize: strong={len(strong_pairs)} review={len(review_pairs)}")
+        (output_dir / '.standardize_candidates.json').write_text(
+            json.dumps(bands, ensure_ascii=False, indent=2)
+        )
+        print(
+            f"[post-extract] standardize: auto={len(bands['auto'])} "
+            f"review={len(bands['review'])} (auto applied on finalize)"
+        )
     except ImportError:
         print("[post-extract] rapidfuzz 미설치. standardization 건너뜀.")
 
@@ -234,6 +385,25 @@ def run_post_extract(args, config):
         json.dumps(infer_input, ensure_ascii=False, indent=2)
     )
     print(f"[post-extract] infer_input: {len(nodes)} nodes, {len(edges)} edges")
+
+    # Belt-and-suspenders privacy gate: prep should already exclude these
+    # sources, so if any triplet here is from an excluded/kg_exclude note it is
+    # a REGRESSION — fail closed before persisting a leaky .all_triplets.json.
+    # (vault path needed for the frontmatter kg_exclude check; prefix check works
+    # even without it.)
+    vault = Path(args.input) if getattr(args, 'input', None) else None
+    bad = [
+        t for t in all_triplets
+        if is_excluded_source(t.get('_source_file', ''))
+        or (vault is not None and note_has_kg_exclude(vault / (t.get('_source_file') or 'x')))
+    ]
+    if bad:
+        srcs = sorted({t.get('_source_file', '') for t in bad})[:5]
+        sys.exit(
+            f"[privacy] post-extract: {len(bad)} triplets from EXCLUDED sources "
+            f"(e.g. {srcs}). prep should have excluded these — regression. "
+            "Re-run prep; do not persist a leaky graph."
+        )
 
     # triplets 임시 저장
     (output_dir / '.all_triplets.json').write_text(
@@ -281,18 +451,16 @@ def run_finalize(args, config):
     from pathlib import Path
     output_dir = Path(args.output_dir)
 
-    all_triplets = json.loads((output_dir / '.all_triplets.json').read_text())
-
-    # approved standardization 적용
-    approved_path = output_dir / '.standardize_approved.json'
-    if approved_path.exists():
-        approved = json.loads(approved_path.read_text())
-        rename_map = {}
-        for pair in approved.get('merged', []):
-            rename_map[pair['b'].lower()] = pair['a']
-        for t in all_triplets:
-            t['subject'] = rename_map.get(t['subject'].lower(), t['subject'])
-            t['object'] = rename_map.get(t['object'].lower(), t['object'])
+    # Fail-closed privacy precondition: never finalize a graph that contains a
+    # triplet from an excluded/kg_exclude source. (post-extract already asserts
+    # .spo/.chunks parity, so the privacy load is the load-bearing guard here.)
+    vault = Path(args.input) if getattr(args, 'input', None) else output_dir.parent
+    # load_clean_graph_state now applies the approved standardization rename map
+    # (transitive-closure-safe) at the single trusted read point, so the
+    # triplets returned here are ALREADY consolidated. The previously separate
+    # rename block here was removed to avoid a redundant second pass; graph.json
+    # node/edge counts are unchanged (renames applied exactly once).
+    all_triplets = load_clean_graph_state(output_dir, vault)
 
     # inferred edges 추가
     inferred_path = output_dir / '.inferred_edges.json'
@@ -370,7 +538,9 @@ def run_inject_links(args, config):
     vault = Path(args.input)
     output_dir = Path(args.output_dir)
 
-    all_triplets = json.loads((output_dir / '.all_triplets.json').read_text())
+    # Fail-closed: an excluded/kg_exclude source must never surface as a shared
+    # entity in an injected note's "Related" section either.
+    all_triplets = load_clean_graph_state(output_dir, vault)
 
     # 파일별 엔티티 집합
     file_entities = defaultdict(set)
@@ -405,12 +575,20 @@ def run_inject_links(args, config):
             return ''
 
     def _is_generated_or_excluded(rel_path: str) -> bool:
+        # Privacy/exclusion via single source of truth: path-prefix gate (incl.
+        # Hiring/Performance/1on1) + frontmatter-scoped kg_exclude. Replaces the
+        # old body-substring 'kg_exclude: true' check (body false positives).
+        if is_excluded_source(rel_path) or note_has_kg_exclude(vault / rel_path):
+            return True
+        # Generated-stub locations (config-driven) stay excluded from visible
+        # graph side effects.
         if any(rel_path.startswith(prefix) for prefix in EXCLUDE_PREFIXES):
             return True
+        # Keep the generated-stub session_source checks (these stubs may not sit
+        # under EXCLUDE_PREFIXES but must never receive injected links).
         content = _read_note(rel_path)
         return (
-            'kg_exclude: true' in content
-            or 'session_source: "ai-kg expand-nodes"' in content
+            'session_source: "ai-kg expand-nodes"' in content
             or 'session_source: "graphify expand-nodes"' in content
         )
 
@@ -510,8 +688,8 @@ def run_expand_nodes(args, config):
     # 1. vault 전체 기존 노트 파일명 집합 (stem 기준, lower)
     existing_stems = {f.stem.lower() for f in vault.rglob('*.md')}
 
-    # 2. all_triplets에서 entity 목록 + 출처 파일 수집
-    all_triplets = json.loads((output_dir / '.all_triplets.json').read_text())
+    # 2. all_triplets에서 entity 목록 + 출처 파일 수집 (fail-closed: 제외 소스 차단)
+    all_triplets = load_clean_graph_state(output_dir, vault)
 
     entity_sources: dict[str, set[str]] = defaultdict(set)
     entity_triplets: dict[str, list[dict]] = defaultdict(list)
@@ -591,8 +769,8 @@ def run_expand_nodes(args, config):
             excerpt_lines = '\n'.join(f'> {s}' for s in excerpts)
             excerpt_section = f'\n## 원문 발췌\n\n{excerpt_lines}\n'
 
-        # 출처 노트
-        all_sources = source_notes | source_files
+        # 출처 노트 (fail-closed: 제외 prefix 소스는 링크에서도 배제)
+        all_sources = {s for s in (source_notes | source_files) if not is_excluded_source(s)}
         source_links = '\n'.join(f'- [[{Path(s).stem}]]' for s in sorted(all_sources)[:10])
 
         frontmatter = f"""---
@@ -698,13 +876,14 @@ def run_suggest_links(args, config):
 
     all_triplets = json.loads(triplets_path.read_text(encoding='utf-8'))
 
-    # approved standardization rename_map 로드 (있으면 동의어 정규화)
+    # approved standardization rename_map 로드 (있으면 동의어 정규화, transitive-closure-safe)
     rename_map = {}
     approved_path = output_dir / '.standardize_approved.json'
     if approved_path.exists():
         approved = json.loads(approved_path.read_text())
         for pair in approved.get('merged', []):
             rename_map[pair['b'].lower()] = pair['a']
+        rename_map = _resolve_rename_map(rename_map)
 
     # --- 내부 헬퍼 ---
 
@@ -785,17 +964,15 @@ def run_suggest_links(args, config):
             # 자기 자신 제외
             if rel_path == target_rel:
                 continue
-            # _generated/ 또는 kg_exclude 제외
+            # _generated/ · 제외 prefix(privacy 포함) · kg_exclude 제외
             if '_generated' in rel_path:
                 continue
+            if is_excluded_source(rel_path):
+                continue
             cand_file = vault_root / rel_path
-            if cand_file.exists():
-                try:
-                    cand_text = cand_file.read_text(encoding='utf-8', errors='ignore')
-                    if 'kg_exclude: true' in cand_text:
-                        continue
-                except Exception:
-                    pass
+            # frontmatter-scoped kg_exclude (body false positives 방지)
+            if note_has_kg_exclude(cand_file):
+                continue
             # Ideas 후보 포함 여부
             if rel_path.startswith('Resources/Ideas') and not include_ideas:
                 continue
@@ -1040,7 +1217,9 @@ def run_synthesize(args, config):
         print(f"[synthesize] {triplets_path} 없음. 먼저 /ai-kg를 실행하세요.")
         return
 
-    all_triplets = json.loads(triplets_path.read_text(encoding='utf-8'))
+    # Defense-in-depth: load via the fail-closed guard so no entity page is ever
+    # minted from an excluded/kg_exclude source.
+    all_triplets = load_clean_graph_state(output_dir, vault)
 
     # 1. entity_sources / entity_triplets 수집 (run_expand_nodes와 동일 패턴)
     entity_sources: dict[str, set[str]] = defaultdict(set)
@@ -1296,7 +1475,9 @@ def run_absorb_query(args, config):
     if not triplets_path.exists():
         print(f"[absorb-query] {triplets_path} 없음. 먼저 /ai-kg 실행 필요.")
         sys.exit(1)
-    all_triplets = json.loads(triplets_path.read_text(encoding='utf-8'))
+    # Fail-closed: absorb-query writes answers into user-facing entity pages, so
+    # refuse to read a graph that contains excluded/kg_exclude sources.
+    all_triplets = load_clean_graph_state(output_dir, vault)
 
     # 1. Triplet-based answer (no LLM).
     target_lc = args.entity.strip().lower()
@@ -1404,9 +1585,13 @@ def run_lint(args, config):
     Checks (warnings/errors):
     1. Entities currently failing passes_synthesize_filter (noise warning).
     2. Resources/Knowledge/entities/*.md files lacking `generated_by: ai-kg` (external insertion).
-    3. EXCLUDE_DIRS coverage (Resources/Knowledge/entities, Resources/Knowledge/synthesis must be excluded).
+    3. EXCLUDE_DIRS coverage — must cover EVERY prefix in entity_filter.EXCLUDE_DIR_PREFIXES,
+       including the privacy dirs Hiring/Performance/1on1 (ERROR on drift).
     4. canonical_id collisions across entity pages.
     5. user_edited:true count (info).
+    6. Privacy leak gate (ERROR): scans .chunks.json source_files AND .all_triplets.json
+       _source_file for any excluded-prefix / kg_exclude source. This is the regression
+       gate for the privacy bug — a hit makes lint exit 1.
 
     Exit code: 1 if any ERROR, 0 otherwise (warnings only).
     """
@@ -1421,14 +1606,68 @@ def run_lint(args, config):
     warnings = 0
     errors = 0
 
-    # Check 3 (always available): EXCLUDE_DIRS coverage
-    required_excludes = {'Resources/Knowledge/entities', 'Resources/Knowledge/synthesis'}
+    # Check 3 (always available): EXCLUDE_DIRS coverage.
+    # Must cover EVERY privacy/structural prefix from the single source of truth
+    # (entity_filter.EXCLUDE_DIR_PREFIXES) — not just entities/synthesis. The
+    # privacy dirs (Hiring, Performance, 1on1) are the load-bearing ones: their
+    # notes lack kg_exclude, so this prefix gate is the ONLY thing keeping them
+    # out of the graph. A drift between EXCLUDE_DIRS and the source of truth here
+    # is a privacy regression.
+    required_excludes = set(EXCLUDE_DIR_PREFIXES)
     missing = required_excludes - set(EXCLUDE_DIRS)
     if missing:
-        print(f"[ERROR] EXCLUDE_DIRS 누락: {sorted(missing)}")
+        print(f"[ERROR] EXCLUDE_DIRS 누락 (privacy/structural prefix): {sorted(missing)}")
         errors += 1
     else:
-        print("[OK] EXCLUDE_DIRS coverage")
+        print(f"[OK] EXCLUDE_DIRS coverage ({len(required_excludes)} prefixes incl. Hiring/Performance/1on1)")
+
+    # Check 6 (privacy leak gate): the regression gate for the privacy bug.
+    # Scan BOTH the chunk source_files (the VERIFIED leak surface — what prep
+    # actually fed into extraction) AND the assembled triplet _source_file
+    # values. ANY excluded-prefix or kg_exclude source here means a sensitive
+    # note slipped into the pipeline → ERROR (lint exits 1).
+    chunks_path = output_dir / '.chunks.json'
+    leaked_chunk_srcs: set[str] = set()
+    leaked_triplet_srcs: set[str] = set()
+    if chunks_path.exists():
+        try:
+            cdata = json.loads(chunks_path.read_text(encoding='utf-8'))
+        except (OSError, json.JSONDecodeError):
+            cdata = {}
+        for c in cdata.get('chunks', []):
+            if not isinstance(c, dict):
+                continue
+            src = (c.get('source_file') or '').strip()
+            if not src:
+                continue
+            if is_excluded_source(src) or note_has_kg_exclude(vault / src):
+                leaked_chunk_srcs.add(src)
+    triplets_path6 = output_dir / '.all_triplets.json'
+    if triplets_path6.exists():
+        try:
+            tdata = json.loads(triplets_path6.read_text(encoding='utf-8'))
+        except (OSError, json.JSONDecodeError):
+            tdata = []
+        for t in tdata:
+            if not isinstance(t, dict):
+                continue
+            src = (t.get('_source_file') or '').strip()
+            if not src or src == 'inferred':
+                continue
+            if is_excluded_source(src) or note_has_kg_exclude(vault / src):
+                leaked_triplet_srcs.add(src)
+    if leaked_chunk_srcs or leaked_triplet_srcs:
+        if leaked_chunk_srcs:
+            print(f"[ERROR] privacy leak in .chunks.json: {len(leaked_chunk_srcs)} excluded source(s) "
+                  f"(예: {sorted(leaked_chunk_srcs)[:5]})")
+        if leaked_triplet_srcs:
+            print(f"[ERROR] privacy leak in .all_triplets.json: {len(leaked_triplet_srcs)} excluded source(s) "
+                  f"(예: {sorted(leaked_triplet_srcs)[:5]})")
+        errors += 1
+    elif chunks_path.exists() or triplets_path6.exists():
+        print("[OK] privacy leak gate (no excluded sources in chunks/triplets)")
+    else:
+        print("[INFO] privacy leak gate 건너뜀 (.chunks.json/.all_triplets.json 없음)")
 
     # Check 1: noise entities from current triplets (only if triplets exist)
     triplets_path = output_dir / '.all_triplets.json'

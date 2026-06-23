@@ -25,3 +25,11 @@ generate-graph = "src.knowledge_graph.main:main"
 
 [tool.setuptools]
 package-dir = {"" = "."}
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+]

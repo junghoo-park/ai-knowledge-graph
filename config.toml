@@ -4,8 +4,55 @@ overlap = 150
 
 [standardization]
 enabled = true
-strong_threshold = 92
-review_threshold = 80
+strong_threshold = 92      # legacy (old pairwise partial_ratio path, now removed)
+review_threshold = 88      # token_sort_ratio cutoff for the human-gated REVIEW band
+
+# Member->canonical PROJECTION families (the coverage lever). Each entity whose
+# surface form matches `match` is projected onto `canonical` (AUTO band), pulling
+# fragmented surface forms into one hub so it clears the synthesize gate
+# (min_sources>=2, min_freq>=3). version_split=true holds back any member that
+# carries a discriminator (version/ticket/step/trailing int) so e.g.
+# OpenMetadata-1.12.8 is NOT collapsed into bare OpenMetadata. Regexes are
+# word-boundary-anchored to avoid matching unrelated words.
+[[standardization.families]]
+canonical = "Composer"
+match = "(?i)\\bcomposer\\b"
+version_split = true
+
+[[standardization.families]]
+canonical = "ODS"
+match = "(?i)\\bods\\b|ods_"
+version_split = true
+
+[[standardization.families]]
+canonical = "OpenMetadata"
+match = "(?i)openmetadata|\\bOM\\b"
+version_split = true
+
+[[standardization.families]]
+canonical = "Airflow"
+match = "(?i)\\bairflow\\b"
+version_split = true
+
+[[standardization.families]]
+canonical = "Iceberg"
+match = "(?i)\\biceberg\\b"
+version_split = true
+
+[[standardization.families]]
+canonical = "BigQuery"
+match = "(?i)\\bbigquery\\b|\\bBQ\\b"
+version_split = true
+
+[[standardization.families]]
+canonical = "Flink"
+match = "(?i)\\bflink\\b"
+version_split = true
+
+[[standardization.families]]
+canonical = "Hermes"
+match = "(?i)\\bhermes\\b"
+version_split = true
 
 [inference]
 enabled = true             # Whether to enable relationship inference
@@ -28,8 +75,11 @@ edge_smooth = false  # Options: false, "dynamic", "continuous", "discrete", "dia
 graph_json_paths = []
 
 [synthesize]
-min_sources = 3  # 3개 이상 서로 다른 소스 파일에서 등장해야 entity 생성
-min_freq = 5     # triplet 5개 이상이어야 entity 생성
+# vault 규모에 맞춘 임계값. 초기 단계(노트 ~수십개)에서 3/5는 통과 0건 →
+# entity page 미생성. 2/3 = "2개 이상 노트 공유 + 3회 이상 언급"으로 강한 신호만 승격.
+# mf=3 유지가 2회짜리 noise(잡엔티티) 차단 핵심. vault가 수백 노트로 커지면 3/5로 환원 검토.
+min_sources = 2  # 2개 이상 서로 다른 소스 파일에서 등장해야 entity 생성
+min_freq = 3     # triplet 3개 이상이어야 entity 생성
 
 [suggest_links]
 min_score = 0.15

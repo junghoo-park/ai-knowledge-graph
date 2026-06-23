@@ -189,6 +189,51 @@ def _read_frontmatter_block(file_path: Path) -> str:
     return m.group(1)
 
 
+# ---------------------------------------------------------------------------
+# Source-path / privacy exclusion (single source of truth)
+# ---------------------------------------------------------------------------
+# Any vault-relative path that startswith one of these prefixes is excluded
+# from the ai-kg prose pipeline. Privacy-sensitive dirs (Hiring, Performance,
+# 1on1) live here because their notes do NOT carry `kg_exclude: true`, so this
+# prefix gate is the ONLY thing keeping them out of the graph (fail-closed).
+EXCLUDE_DIR_PREFIXES = (
+    'Areas/Team Management/1on1',
+    'Areas/Team Management/Hiring',        # privacy — exclude
+    'Areas/Team Management/Performance',   # privacy — exclude (NOTE: these notes lack kg_exclude, so prefix is the ONLY gate)
+    'Resources/Knowledge/entities',
+    'Resources/Knowledge/synthesis',
+    'Resources/Knowledge/code-kg',
+)   # NOTE: 'Members' intentionally NOT excluded (user decision: keep).
+
+
+def is_excluded_source(rel_path: str) -> bool:
+    """True iff a vault-relative path falls under an excluded prefix."""
+    if not rel_path:
+        return False
+    return any(rel_path.startswith(p) for p in EXCLUDE_DIR_PREFIXES)
+
+
+# Frontmatter-scoped kg_exclude match. Anchored via _read_frontmatter_block so
+# a body mention of `kg_exclude: true` (e.g. in a code block) does NOT trigger.
+_KG_EXCLUDE_RE = re.compile(
+    r"(?m)^\s*kg_exclude\s*:\s*(?:true|True|TRUE)\s*$",
+)
+
+
+def note_has_kg_exclude(file_path) -> bool:
+    """True iff YAML frontmatter sets kg_exclude: true (frontmatter-scoped, body-safe).
+
+    Returns False for missing files, unreadable files, files without leading
+    frontmatter, or frontmatter where kg_exclude is absent/falsey.
+    """
+    if not file_path:
+        return False
+    fm = _read_frontmatter_block(Path(file_path))
+    if not fm:
+        return False
+    return _KG_EXCLUDE_RE.search(fm) is not None
+
+
 def _status_from_file(file_path: Path) -> str:
     """Extract `status:` value from frontmatter, lowercased. '' if absent."""
     fm = _read_frontmatter_block(file_path)
