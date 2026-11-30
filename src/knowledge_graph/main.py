@@ -888,18 +888,21 @@ def run_suggest_links(args, config):
     # --- 내부 헬퍼 ---
 
     def _read_frontmatter(text):
-        """YAML frontmatter 파싱. (dict, body_str) 반환. 파싱 실패·비-dict 면 (None, text) — 덮어쓰기 방지."""
+        """YAML frontmatter 파싱. (dict, body_str) 반환.
+        닫힘 누락·파싱 실패·비-dict·주석만 있는 블록이면 (None, text) — 쓰면 원 frontmatter 가 사라진다."""
         if not text.startswith('---'):
-            return {}, text
+            return {}, '\n' + text  # 새 블록의 닫는 '---' 와 본문 첫 줄이 붙지 않게
         end = text.find('\n---', 3)
         if end == -1:
-            return {}, text
+            return None, text
         fm_raw = text[3:end].strip()
         body = text[end + 4:]  # '\n---' 이후
         try:
-            fm = yaml.safe_load(fm_raw) or {}
+            fm = yaml.safe_load(fm_raw)
         except Exception:
             return None, text
+        if fm is None and not fm_raw:
+            fm = {}
         if not isinstance(fm, dict):
             return None, text
         return fm, body
