@@ -888,7 +888,7 @@ def run_suggest_links(args, config):
     # --- 내부 헬퍼 ---
 
     def _read_frontmatter(text):
-        """YAML frontmatter 파싱. (dict, body_str) 반환."""
+        """YAML frontmatter 파싱. (dict, body_str) 반환. 파싱 실패·비-dict 면 (None, text) — 덮어쓰기 방지."""
         if not text.startswith('---'):
             return {}, text
         end = text.find('\n---', 3)
@@ -899,7 +899,9 @@ def run_suggest_links(args, config):
         try:
             fm = yaml.safe_load(fm_raw) or {}
         except Exception:
-            fm = {}
+            return None, text
+        if not isinstance(fm, dict):
+            return None, text
         return fm, body
 
     def _write_frontmatter(fm_dict, body):
@@ -1059,6 +1061,9 @@ def run_suggest_links(args, config):
             return False
 
         fm, body = _read_frontmatter(text)
+        if fm is None:
+            print(f"  [경고] {idea_path}: frontmatter 파싱 실패 — 데이터 손실 방지로 쓰지 않음", file=sys.stderr)
+            return False
         existing = fm.get('linked_to', '')
 
         # 기존값 정규화
